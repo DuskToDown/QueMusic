@@ -4,7 +4,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QueMusic 1.0
-import QtQuick.Controls.Basic
 
 Item {
     id: favouritePage
@@ -26,17 +25,6 @@ Item {
         model: FavoritePlaylists
         options: favouritePage.favSortOptions
         nameRole: "title"
-    }
-    QMenu {
-        id: sortMenu
-        model: favouritePage.favSortOptions.map(o => o.label)
-        current: listSort.menuIndex
-        onClicked: (i) => {
-            listSort.selectMenu(i);
-            favouritePage.setMode = 0;
-            favouritePage.chooseIndex = [];
-            favouritePage.scrollTop;
-        }
     }
 
     // 打开收藏夹：切到该夹歌曲并滑出歌曲窗口
@@ -144,7 +132,19 @@ Item {
                 text: "排序"
                 iconCharacter: "\uf10b"
                 buttonColor: Theme.primaryColor
-                onClicked: sortMenu.popup(sortBtn, 0, sortBtn.height + 6)
+                onClicked: sortMenu.popup(1, sortBtn.height + 6)
+                QMenu {
+                    id: sortMenu
+                    model: favouritePage.favSortOptions.map(o => o.label)
+                    current: listSort.menuIndex
+                    parent: sortBtn
+                    onClicked: (i) => {
+                        listSort.selectMenu(i);
+                        favouritePage.setMode = 0;
+                        favouritePage.chooseIndex = [];
+                        favouritePage.scrollTop;
+                    }
+                }
             }
             QButton {
                 visible: favouriteChildPage.lastIndex === 3
@@ -261,8 +261,6 @@ Item {
                                 iconCharacter: "\uf005"
                                 width: 36; height: 36; radius: 18
                                 buttonColor: "transparent"
-                                hoverColor: Qt.rgba(0.5,0.5,0.5,0.2)
-                                shadowEnabled: false
                                 tipText: "重命名收藏夹"
                                 onClicked: {
                                     if (favFolderRow.isDefault) { Options.warned("无法修改默认收藏夹名称", 0); return }
@@ -276,7 +274,6 @@ Item {
                                 width: 36; height: 36; radius: 18
                                 buttonColor: "transparent"
                                 hoverColor: Qt.rgba(1.0,0.5,0.5,0.8)
-                                shadowEnabled: false
                                 tipText: "删除收藏夹"
                                 onClicked: {
                                     if (favFolderRow.isDefault) { Options.warned("无法删除默认收藏夹", 0); return }
@@ -342,7 +339,7 @@ Item {
                     anchors.centerIn: parent
                     visible: FavoritePlaylists.loading
                     playing: visible
-                    source: "qrc:/QueMusic/resources/loader.gif"
+                    source: Options.darkis ? "qrc:/QueMusic/resources/loader-light.gif" : "qrc:/QueMusic/resources/loader-dark.gif"
                 }
                 Text {
                     anchors.centerIn: parent
@@ -384,7 +381,7 @@ Item {
 
                 function addToQueue(e: var): void {
                     if (Options.queue.indexOfPath(e.path) !== -1) return
-                    Options.queue.append({ name: e.title, path: e.path, songer: e.artist, source: e.source })
+                    Options.queue.append({ name: e.title, path: e.path, artist: e.artist, source: e.source })
                     Options.warned("已加入播放列表", 1)
                 }
                 function toggleFav(e: var): void {
@@ -553,16 +550,6 @@ Item {
                 nameRole: "title"
             }
 
-            QMenu {
-                id: favSongSortMenu
-                model: favSongSort.options.map(o => o.label)
-                current: favSongSort.menuIndex
-                onClicked: (i) => {
-                    favSongSort.selectMenu(i)
-                    favSongView.scrollTop()
-                }
-            }
-
             // 全部加入播放列表，play=true 时立即播放
             function playAll(play: bool): void {
                 const total = FavoriteSongs.count
@@ -570,8 +557,8 @@ Item {
                 const rows = []
                 for (let i = 0; i < total; i++) {
                     const item = favSongSort.at(i)
-                    if (item && item.id)
-                        rows.push({ name: item.title, path: item.id, songer: item.artist, source: item.source })
+                    if (item && item.songId)
+                        rows.push({ name: item.title, path: item.songId, artist: item.artist, source: item.source })
                 }
                 const added = rows.length > 0 ? Options.queue.appendBatch(rows) : 0
                 if (added === 0) {
@@ -613,7 +600,6 @@ Item {
                 SButton {
                     width: 36; height: 36; radius: Style.labelRadius
                     iconCharacter: "\uf095"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "全部加入播放列表"
                     onClicked: playAll(false)
@@ -621,7 +607,6 @@ Item {
                 SButton {
                     width: 36; height: 36; radius: Style.labelRadius
                     iconCharacter: "\uf10c"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "刷新收藏夹"
                     onClicked: {
@@ -634,10 +619,20 @@ Item {
                     id: favSortBtn
                     width: 48; height: 36; radius: Style.labelRadius
                     iconCharacter: "\uf10b"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "排序方式"
-                    onClicked: favSongSortMenu.popup(favSortBtn, 0, favSortBtn.height + 6)
+                    onClicked: favSongSortMenu.popup(1, favSortBtn.height + 6)
+
+                    QMenu {
+                        id: favSongSortMenu
+                        model: favSongSort.options.map(o => o.label)
+                        current: favSongSort.menuIndex
+                        parent: favSortBtn
+                        onClicked: (i) => {
+                            favSongSort.selectMenu(i)
+                            favSongView.scrollTop()
+                        }
+                    }
                 }
             }
 
@@ -664,7 +659,7 @@ Item {
                 }
             }
 
-            TextField {
+            QTextField {
                 id: favSearchInput
                 x: songFavListMusic.width - width - 24
                 y: 76
@@ -701,7 +696,6 @@ Item {
                     iconCharacter: "\uf025"
                     iconSize: 15
                     buttonColor: "transparent"
-                    shadowEnabled: false
                     onClicked: favSearchInput.text = ""
                 }
             }

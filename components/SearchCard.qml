@@ -3,14 +3,15 @@
 //
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Templates
 import QueMusic 1.0
-import QtQuick.Controls.Basic
+
     // 毛玻璃对话框主体
 Popup {
     id: dialog
+    parent: Overlay.overlay
     property Item blurSource: Options.mainLayout // 使用父内容作为模糊源
     property rect rectXy: Qt.rect(dialog.x, dialog.y, dialog.width, dialog.height)
-    parent: Overlay.overlay
     x: 226
     y: 64
     z: 3
@@ -49,12 +50,13 @@ Popup {
             text: "清理"
             visible: Config.searchList.length > 0
             font.pixelSize: Style.textTip
-            color: clearArea.containsMouse ? Theme.fontColor : Theme.textColor
-            MouseArea {
+            color: clearArea.hovered ? Theme.fontColor : Theme.textColor
+            TapHandler {
+                onTapped: titleMenu.popup();
+            }
+            HoverHandler {
                 id: clearArea
-                anchors.fill: parent
-                hoverEnabled: true
-                onClicked: titleMenu.popup();
+                cursorShape: Qt.PointingHandCursor
             }
             QMenu {
                 id: titleMenu
@@ -65,10 +67,10 @@ Popup {
                             Config.searchList = [];
                             break;
                         case 1:
-                            if(Config.searchList.length > 10) Config.searchList.length = 10;
+                            if(Config.searchList.length > 10) Config.searchList = Config.searchList.slice(0, 10);
                             break;
                         case 1:
-                            if(Config.searchList.length > 20) Config.searchList.length = 20;
+                            if(Config.searchList.length > 20) Config.searchList = Config.searchList.slice(0, 20);
                             break;
                     }
                 }
@@ -99,7 +101,7 @@ Popup {
                         radius: parent.radius
                         anchors.fill: parent
                         color: Theme.hoverColor
-                        opacity: searchArea.containsMouse ? 1 : 0
+                        opacity: searchArea.hovered ? 1 : 0
                         Behavior on opacity { NumberAnimation { duration: 120 } }
                     }
 
@@ -117,11 +119,13 @@ Popup {
                         color: Theme.fontColor
                         font.pixelSize: Style.text
                     }
-                    MouseArea {
+                    TapHandler {
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: dialog.searchIndex(cardDel.index);
+                    }
+                    HoverHandler {
                         id: searchArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: dialog.searchIndex(cardDel.index);
+                        cursorShape: Qt.PointingHandCursor
                     }
                 }
             }

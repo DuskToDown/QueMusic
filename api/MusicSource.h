@@ -57,6 +57,10 @@ protected:
     { Q_UNUSED(keyword) Q_UNUSED(type) Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::SearchSongs); }
     virtual void onSearchLyrics(const QString &keyword, int page, int pageSize)
     { Q_UNUSED(keyword) Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::SearchLyrics); }
+    virtual void onSearchMvs(const QString &keyword, int page, int pageSize, const QString &action)
+    { Q_UNUSED(keyword) Q_UNUSED(page) Q_UNUSED(pageSize) Q_UNUSED(action) unsupported(ApiAction::SearchMvs); }
+    virtual void onMvInfo(const QString &mvid)
+    { Q_UNUSED(mvid) unsupported(ApiAction::MvInfo); }
     virtual void onPlaylistMenu(int type)
     { Q_UNUSED(type) unsupported(ApiAction::PlaylistMenu); }
     virtual void onMusicPlaylists(const QString &tagid, int page, int pageSize)
@@ -71,6 +75,8 @@ protected:
     { Q_UNUSED(type) unsupported(ApiAction::HotPlaylistMenu); }
     virtual void onHotPlaylists(int page, int pageSize)
     { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::HotPlaylists); }
+    virtual void onRecommendPlaylists(int page, int pageSize)
+    { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::RecommendPlaylists); }
     virtual void onNewSongs(int type, int page, int pageSize)
     { Q_UNUSED(type) Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::NewSongs); }
     virtual void onAllToplist() { unsupported(ApiAction::AllToplist); }
@@ -92,6 +98,12 @@ protected:
     { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::PersonalFm); }
     virtual void onPersonalRadar(int page, int pageSize)
     { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::PersonalRadar); }
+    virtual void onUserPlaylists(int page, int pageSize)
+    { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::UserPlaylists); }
+    virtual void onUserFavoriteSongs(int page, int pageSize)
+    { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::UserFavoriteSongs); }
+    virtual void onFollowedArtists(int page, int pageSize)
+    { Q_UNUSED(page) Q_UNUSED(pageSize) unsupported(ApiAction::FollowedArtists); }
 
     void deliver(const QString &action, const QVariant &data, int source);
     void deliverError(const QString &action, int source, int code,

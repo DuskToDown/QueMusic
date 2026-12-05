@@ -3,12 +3,15 @@
 
 #include "MusicApiService.h"
 
+#include "AppSettings.h"
+
 #include "ApiActions.h"
 #include "ApiCommon.h"
 #include "ApiResultRouter.h"
 #include "platform/BilibiliApi.h"
 #include "platform/KugouApi.h"
 #include "LocalMedia.h"
+#include "MvProxy.h"
 #include "LyricTimeline.h"
 #include "platform/NeteaseCloudApi.h"
 #include "platform/QQMusicApi.h"
@@ -21,14 +24,17 @@
 #include "sources/ScriptSourceHost.h"
 
 #include "../cpp/AccountManager.h"
+#include "Config.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDebug>
+#include <QDesktopServices>
 #include <QDir>
 #include <QJSEngine>
 #include <QQmlEngine>
+#include <QRegularExpression>
 #include <QSet>
-#include <QSettings>
 #include <QStandardPaths>
 #include <QVariant>
 
@@ -42,6 +48,13 @@ QString appConfigPath()
 {
     return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
            + "/BroNekoX";
+}
+
+bool sourceSupportsMv(int source)
+{
+    return source == ApiSource::Kugou || source == ApiSource::Netease
+        || source == ApiSource::Bilibili || source == ApiSource::QQMusic
+        || source >= ApiSource::PluginBase;
 }
 } // namespace
 
@@ -79,6 +92,7 @@ MusicApiService::MusicApiService(QObject *parent)
 {
     m_qualityCache = std::make_unique<QualityHashCache>(this);
     m_localMedia = std::make_unique<LocalMedia>(this);
+    m_mvProxy = std::make_unique<MvProxy>(this);
     m_kugou = std::make_unique<KugouApi>(this);
     m_netease = std::make_unique<NeteaseCloudApi>(this);
     m_bilibili = std::make_unique<BilibiliApi>(this);
@@ -95,6 +109,7 @@ MusicApiService::MusicApiService(QObject *parent)
     models.playlistMenu = &m_allPlaylistMenu;
     models.playlistSongs = &m_playlistSong;
     models.hotPlaylists = &m_hotPlayLists;
+    models.recommendPlaylists = &m_recommendPlaylists;
     models.hotlistMenu = &m_getHotlistMenu;
     models.musicToplist = &m_musicToplist;
     models.toplistList = &m_toplistList;
@@ -102,6 +117,9 @@ MusicApiService::MusicApiService(QObject *parent)
     models.personalFm = &m_personalFm;
     models.personalRadar = &m_personalRadar;
     models.comments = &m_comments;
+    models.userPlaylists = &m_userPlaylists;
+    models.userFavoriteSongs = &m_userFavoriteSongs;
+    models.followedArtists = &m_followedArtists;
 
     m_router = std::make_unique<ApiResultRouter>(models, m_qualityCache.get(), this);
     m_playback = std::make_unique<PlaybackCoordinator>(m_qualityCache.get(), this);
@@ -120,8 +138,10 @@ MusicApiService::MusicApiService(QObject *parent)
     connect(m_spotify.get(), &SpotifyApi::resultReady, this, &MusicApiService::handleResult);
     connect(m_apple.get(), &AppleMusicApi::resultReady, this, &MusicApiService::handleResult);
     connect(m_scripts.get(), &ScriptSourceHost::resultReady, this, &MusicApiService::handleResult);
-    connect(m_scripts.get(), &ScriptSourceHost::pluginsChanged, this,
-            &MusicApiService::rebuildSources);
+    connect(m_scripts.get(), &ScriptSourceHost::pluginsChanged, this, [this] {
+        rebuildSources();
+        refreshSourcePlugins();
+    });
 
     connect(m_router.get(), &ApiResultRouter::commentsHasMoreChanged, this,
             &MusicApiService::setCommentsHasMore);
@@ -133,6 +153,10 @@ MusicApiService::MusicApiService(QObject *parent)
             &PlaybackCoordinator::handleLyricInfo);
     connect(m_router.get(), &ApiResultRouter::lyricSearchReady, m_playback.get(),
             &PlaybackCoordinator::handleLyricSearchResult);
+    connect(m_router.get(), &ApiResultRouter::mvInfoReady, this,
+            &MusicApiService::handleMvInfo);
+    connect(m_router.get(), &ApiResultRouter::mvCandidatesReady, this,
+            &MusicApiService::handleMvCandidates);
 
     connect(m_playback.get(), &PlaybackCoordinator::urlplay, this, &MusicApiService::urlplay);
     connect(m_playback.get(), &PlaybackCoordinator::playUrlReady, this,
@@ -159,6 +183,11 @@ MusicApiService::MusicApiService(QObject *parent)
             [this](const QString &action, const QVariantMap &args, int source) {
                 send(action, args, source, true);
             });
+    m_playback->setSoundQuality(m_soundQuality);
+    connect(m_playback.get(), &PlaybackCoordinator::lowQualityRequested, this,
+            [this](const QString &hash, int source) {
+                getMusicInfoAtQuality(hash, 0, source, 0);
+            });
     connect(m_playback.get(), &PlaybackCoordinator::downloadRequested, this,
             [this](const QString &url, const QString &fileName, const QVariantMap &meta) {
                 m_downloader.addDownload(url, fileName, meta);
@@ -173,14 +202,39 @@ MusicApiService::MusicApiService(QObject *parent)
     connect(this, &MusicApiService::songFilterChanged, this,
             [this] { m_router->setSongFilter(m_songFilter); });
 
+    Config *config = Config::instance();
+    m_source = config->mainMusicSource();
+    m_soundQuality = qBound(0, config->soundQuality(), 3);
+    m_downloader.setDownloadPath(config->downloadFolder());
+    if (m_playback)
+        m_playback->setDefaultSource(m_source);
+    connect(config, &Config::mainMusicSourceChanged, this, [this, config] {
+        const int source = config->mainMusicSource();
+        if (m_source == source)
+            return;
+        m_source = source;
+        if (m_playback)
+            m_playback->setDefaultSource(source);
+        emit songSourceChanged();
+    });
+    connect(config, &Config::soundQualityChanged, this, [this, config] {
+        const int quality = qBound(0, config->soundQuality(), 3);
+        if (m_soundQuality == quality)
+            return;
+        m_soundQuality = quality;
+        refreshCredentials();
+        emit soundQualityChanged();
+    });
+    connect(config, &Config::downloadFolderChanged, this, [this, config] {
+        m_downloader.setDownloadPath(config->downloadFolder());
+    });
+
     const QString sourcesDir = appConfigPath() + "/QueMusic/sources";
+    m_sourcesDir = sourcesDir;
     QDir().mkpath(sourcesDir);
     m_scripts->setPluginDir(sourcesDir);
     rebuildSources();
     m_scripts->reload();
-
-    QSettings options(appConfigPath() + "/QueMusic.ini", QSettings::IniFormat);
-    m_soundQuality = options.value("Options/soundQuality", 1).toInt();
     refreshCredentials();
 
     m_requestWatchdog.setSingleShot(true);
@@ -204,6 +258,9 @@ MusicApiService::~MusicApiService()
 {
     if (s_instance == this)
         s_instance = nullptr;
+    // 两者持有模型指针，必须先于模型成员析构
+    m_router.reset();
+    m_playback.reset();
 }
 
 void MusicApiService::setAccountManager(AccountManager *am)
@@ -224,8 +281,13 @@ void MusicApiService::setAccountManager(AccountManager *am)
             if (!m_account->isSpotifyLoggedIn() && m_source == ApiSource::Spotify) setSongSource(ApiSource::Kugou);
         });
         connect(m_account, &AccountManager::appleLoginChanged, this, [this] {
+            refreshCredentials();
             if (!m_account->isAppleLoggedIn() && m_source == ApiSource::AppleMusic) setSongSource(ApiSource::Kugou);
         });
+        connect(m_account, &AccountManager::bilibiliLoginChanged, this,
+                &MusicApiService::refreshCredentials);
+        connect(m_account, &AccountManager::qqLoginChanged, this,
+                &MusicApiService::refreshCredentials);
     }
     refreshAccountState();
 }
@@ -262,6 +324,25 @@ void MusicApiService::refreshCredentials()
         spotify.loggedIn = m_account->isSpotifyLoggedIn();
         spotify.quality = m_soundQuality;
         m_credentials.insert(ApiSource::Spotify, spotify);
+
+        SourceCredentials bilibili;
+        bilibili.cookie = m_account->bilibiliCookie();
+        bilibili.loggedIn = m_account->isBilibiliLoggedIn();
+        bilibili.quality = m_soundQuality;
+        m_credentials.insert(ApiSource::Bilibili, bilibili);
+
+        SourceCredentials qq;
+        qq.cookie = m_account->qqCookie();
+        qq.loggedIn = m_account->isQQLoggedIn();
+        qq.quality = m_soundQuality;
+        m_credentials.insert(ApiSource::QQMusic, qq);
+
+        SourceCredentials apple;
+        apple.cookie = m_account->appleUserToken();
+        apple.accessToken = m_account->appleDeveloperToken();
+        apple.loggedIn = m_account->isAppleLoggedIn();
+        apple.quality = m_soundQuality;
+        m_credentials.insert(ApiSource::AppleMusic, apple);
     }
 
     SourceCredentials fallback;
@@ -293,10 +374,16 @@ void MusicApiService::setSongSource(int source)
     }
     if (m_source != source) {
         m_source = source;
+        Config::instance()->set_mainMusicSource(source);
         if (m_playback)
             m_playback->setDefaultSource(source);
         emit songSourceChanged();
     }
+}
+
+void MusicApiService::setDownloadPath(const QString &path)
+{
+    Config::instance()->set_downloadFolder(path);
 }
 
 void MusicApiService::setSoundQuality(int quality)
@@ -304,6 +391,8 @@ void MusicApiService::setSoundQuality(int quality)
     const int bounded = qBound(0, quality, 3);
     if (m_soundQuality != bounded) {
         m_soundQuality = bounded;
+        Config::instance()->set_soundQuality(bounded);
+        m_playback->setSoundQuality(bounded);
         refreshCredentials();
         emit soundQualityChanged();
     }
@@ -353,7 +442,6 @@ void MusicApiService::rebuildSources()
                       builtin(ApiSource::QQMusic, QStringLiteral("QQ音乐")),
                       builtin(ApiSource::Spotify, "Spotify"),
                       builtin(ApiSource::AppleMusic, "Apple Music")};
-    list += m_scripts->plugins();
 
     m_sourceList = list;
     m_sourceNames.clear();
@@ -403,12 +491,38 @@ void MusicApiService::sendResolved(const QString &action, const QVariantMap &arg
     if (tracked)
         beginRequest(action);
 
+    if (ApiAction::isAccountAction(action) && ApiSource::isBuiltin(resolvedSource)
+        && !m_credentials.value(resolvedSource).loggedIn) {
+        emit warned(QStringLiteral("请先登录%1").arg(sourceNameOf(resolvedSource)), 2);
+        m_router->route(action, ApiCommon::listResult({}), resolvedSource);
+        if (tracked)
+            endRequest(action);
+        return;
+    }
+
     MusicSource *provider = m_registry.source(resolvedSource);
     if (!provider) {
         qWarning() << "[api] 音源不可用:" << resolvedSource << "action:" << action;
         if (tracked) endRequest(action);
         return;
     }
+
+    // 同一请求在途时丢弃重复（页面反复进出、滚动抖动）
+    const QString prefix = action + QLatin1Char('|') + QString::number(resolvedSource) + QLatin1Char('|');
+    QStringList argParts;
+    for (auto it = args.cbegin(); it != args.cend(); ++it)
+        argParts << it.key() + QLatin1Char('=') + it.value().toString();
+    argParts.sort();
+    const QString key = prefix + QString::number(qHash(argParts.join(QLatin1Char('&'))));
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_inflight.value(key, 0) > now - 3000) {
+        if (tracked)
+            endRequest(action);
+        return;
+    }
+    if (m_inflight.size() > 64)
+        m_inflight.clear();
+    m_inflight.insert(key, now);
 
     provider->request(resolvedSource, action, args);
 }
@@ -417,6 +531,214 @@ void MusicApiService::searchSongs(const QString &keyword, int type, int page, in
                                   int source)
 {
     send(ApiAction::SearchSongs, {{ApiArg::Keyword, keyword}, {ApiArg::Type, type}, {ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
+}
+
+void MusicApiService::searchMvs(const QString &keyword, int page, int pageSize, int source)
+{
+    if (keyword.trimmed().isEmpty())
+        return;
+
+    const int resolved = resolveSource(source);
+    if (!sourceSupportsMv(resolved)) {
+        emit warned(QStringLiteral("%1 暂不支持 MV，试试酷狗 / 网易云 / QQ音乐 / 哔哩哔哩")
+                        .arg(sourceNameOf(resolved)),
+                    2);
+        return;
+    }
+    send(ApiAction::SearchMvs,
+         {{ApiArg::Keyword, keyword}, {ApiArg::Page, qMax(1, page)},
+          {ApiArg::PageSize, qBound(1, pageSize, 50)}},
+         source);
+}
+
+QVariantMap MusicApiService::pickBestMv(const QVariantList &items, const QString &title,
+                                        const QString &artist)
+{
+    if (items.isEmpty())
+        return {};
+
+    static const QRegularExpression separators(QStringLiteral("[/、,，&;；]"));
+    const QString wantTitle = title.trimmed().toLower();
+    const QString wantArtist = artist.split(separators).first().trimmed().toLower();
+
+    QVariantMap best;
+    int bestScore = -1;
+    for (const QVariant &entry : items) {
+        const QVariantMap item = entry.toMap();
+        if (item.value(ApiCommon::kHash).toString().isEmpty())
+            continue;
+        const QString itemTitle = item.value(ApiCommon::kTitle).toString().trimmed().toLower();
+        const QString itemArtist = item.value(ApiCommon::kArtist).toString().trimmed().toLower();
+        int score = 0;
+        if (!wantTitle.isEmpty() && !itemTitle.isEmpty()) {
+            if (itemTitle == wantTitle)
+                score += 8;
+            else if (itemTitle.contains(wantTitle) || wantTitle.contains(itemTitle))
+                score += 5;
+        }
+        if (!wantArtist.isEmpty() && !itemArtist.isEmpty()) {
+            if (itemArtist == wantArtist)
+                score += 6;
+            else if (itemArtist.contains(wantArtist) || wantArtist.contains(itemArtist))
+                score += 3;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = item;
+        }
+    }
+    return best;
+}
+
+void MusicApiService::setMv(const QVariantMap &mv, int source)
+{
+    m_mvCurrent = mv;
+    m_mvSource = source;
+    m_mvTitle = mv.value(ApiCommon::kTitle).toString();
+    m_mvArtist = mv.value(ApiCommon::kArtist).toString();
+    m_mvCover = ApiCommon::httpsUrl(mv.value(ApiCommon::kCover).toString())
+                    .replace(QLatin1String("{size}"), QStringLiteral("480"));
+    emit mvMetaChanged();
+}
+
+bool MusicApiService::playMv(const QVariantMap &mv, int source)
+{
+    if (mv.isEmpty())
+        return false;
+
+    const QVariant itemSource = mv.value(QStringLiteral("source"));
+    int resolved = source >= 0 ? source
+                               : (itemSource.isValid() ? itemSource.toInt() : m_source);
+    if (resolved < 0)
+        resolved = m_source;
+    if (!m_registry.contains(resolved)) {
+        emit warned(QStringLiteral("音源不可用"), 2);
+        return false;
+    }
+
+    if (source < 0)
+        m_mvSwitching = false;
+    if (!m_mvSwitching) {
+        m_mvSearchTitle = mv.value(ApiCommon::kTitle).toString();
+        m_mvSearchArtist = mv.value(ApiCommon::kArtist).toString();
+    }
+
+    setMv(mv, resolved);
+    m_mvUrl.clear();
+    m_mvError.clear();
+    emit mvUrlChanged();
+    emit mvErrorChanged();
+    emit mvReady();
+
+    if (!sourceSupportsMv(resolved)) {
+        failMv(QStringLiteral("%1 暂不支持 MV 播放").arg(sourceNameOf(resolved)));
+        return true;
+    }
+
+    if (itemSource.isValid() && itemSource.toInt() == resolved) {
+        resolveMv();
+        return true;
+    }
+
+    m_mvSwitching = true;
+    m_mvLoading = true;
+    emit mvLoadingChanged();
+    send(ApiAction::SearchMvsCandidates,
+         {{ApiArg::Keyword, (m_mvSearchTitle + QLatin1Char(' ')
+                             + m_mvSearchArtist).trimmed()},
+          {ApiArg::Page, 1}, {ApiArg::PageSize, 20}},
+         resolved, true);
+    return true;
+}
+
+void MusicApiService::resolveMv()
+{
+    const QString id = m_mvCurrent.value(ApiCommon::kHash).toString();
+    if (id.isEmpty()) {
+        failMv(QStringLiteral("这个平台没有返回可播放的 MV 标识"));
+        return;
+    }
+    m_mvSwitching = false;
+    m_mvLoading = true;
+    emit mvLoadingChanged();
+    send(ApiAction::MvInfo, {{ApiArg::Hash, id}, {ApiArg::Id, id}}, m_mvSource, true);
+}
+
+void MusicApiService::switchMvSource(int source)
+{
+    if (m_mvCurrent.isEmpty()) {
+        emit warned(QStringLiteral("还没有在播放的 MV"), 2);
+        return;
+    }
+    if (source == m_mvSource) {
+        retryMv();
+        return;
+    }
+    m_mvSwitching = true;
+    playMv(m_mvCurrent, source);
+}
+
+void MusicApiService::retryMv()
+{
+    if (m_mvCurrent.isEmpty())
+        return;
+    for (auto it = m_inflight.begin(); it != m_inflight.end();) {
+        if (it.key().startsWith(ApiAction::MvInfo + QLatin1Char('|')))
+            it = m_inflight.erase(it);
+        else
+            ++it;
+    }
+    if (!m_mvUrl.isEmpty()) {
+        m_mvUrl.clear();
+        emit mvUrlChanged();
+    }
+    resolveMv();
+}
+
+void MusicApiService::failMv(const QString &message)
+{
+    m_mvLoading = false;
+    m_mvSwitching = false;
+    m_mvUrl.clear();
+    m_mvError = message.isEmpty()
+        ? QStringLiteral("这个平台暂时拿不到 MV 地址，可以切换到别的平台试试")
+        : message;
+    emit mvUrlChanged();
+    emit mvLoadingChanged();
+    emit mvErrorChanged();
+}
+
+void MusicApiService::handleMvInfo(const QVariantMap &message, int source)
+{
+    Q_UNUSED(source)
+    const QString url = message.value(QStringLiteral("url")).toString();
+    if (url.isEmpty() || message.contains(QStringLiteral("error"))) {
+        failMv(message.value(QStringLiteral("message")).toString());
+        return;
+    }
+    m_mvUrl = url;
+    if (source == ApiSource::Bilibili && m_mvProxy)
+        m_mvUrl = m_mvProxy->playableUrl(url, QStringLiteral("https://www.bilibili.com/"));
+    m_mvLoading = false;
+    m_mvSwitching = false;
+    m_mvError.clear();
+    emit mvUrlChanged();
+    emit mvLoadingChanged();
+    emit mvErrorChanged();
+}
+
+void MusicApiService::handleMvCandidates(const QVariantList &items, int source)
+{
+    if (!m_mvSwitching || source != m_mvSource)
+        return;
+    const QVariantMap best = pickBestMv(items, m_mvSearchTitle, m_mvSearchArtist);
+    if (best.isEmpty()) {
+        failMv(QStringLiteral("%1 没有找到这个 MV，换一个平台再试试")
+                   .arg(sourceNameOf(source)));
+        return;
+    }
+    setMv(best, source);
+    resolveMv();
 }
 
 void MusicApiService::getPlaylistMenu(int type, int source)
@@ -446,6 +768,21 @@ void MusicApiService::getRecommendSongs(int page, int pageSize, int source)
     send(ApiAction::RecommendSongs, {{ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
 }
 
+void MusicApiService::getUserPlaylists(int page, int pageSize, int source)
+{
+    send(ApiAction::UserPlaylists, {{ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
+}
+
+void MusicApiService::getUserFavoriteSongs(int page, int pageSize, int source)
+{
+    send(ApiAction::UserFavoriteSongs, {{ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
+}
+
+void MusicApiService::getFollowedArtists(int page, int pageSize, int source)
+{
+    send(ApiAction::FollowedArtists, {{ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
+}
+
 void MusicApiService::getHotPlaylistMenu(int type, int source)
 {
     send(ApiAction::HotPlaylistMenu, QVariantMap{{ApiArg::Type, type}}, source);
@@ -454,6 +791,11 @@ void MusicApiService::getHotPlaylistMenu(int type, int source)
 void MusicApiService::getHotPlaylists(int page, int pageSize, int source)
 {
     send(ApiAction::HotPlaylists, {{ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
+}
+
+void MusicApiService::getRecommendPlaylists(int page, int pageSize, int source)
+{
+    send(ApiAction::RecommendPlaylists, {{ApiArg::Page, page}, {ApiArg::PageSize, pageSize}}, source);
 }
 
 void MusicApiService::getNewSongs(int type, int page, int pageSize, int source)
@@ -497,6 +839,88 @@ void MusicApiService::getMusicInfo(const QString &hash, int type, int source)
     sendResolved(ApiAction::MusicInfo, {{ApiArg::Hash, playHash}, {ApiArg::Id, playHash}, {ApiArg::Type, type}}, resolved, type != 2);
 }
 
+void MusicApiService::refreshSourcePlugins()
+{
+    m_sourcePluginList.clear();
+    QList<int> ids;
+    const QVariantList plugins = m_scripts->plugins();
+    m_sourcePluginList.reserve(plugins.size());
+    for (const QVariant &entry : plugins) {
+        QVariantMap map = entry.toMap();
+        const int id = map.value("id").toInt();
+        const bool enabled = AppSettings::value("Plugins/source", QString::number(id), true).toBool();
+        map.insert("enabled", enabled);
+        m_sourcePluginList << map;
+        if (enabled && id > 0)
+            ids << id;
+    }
+    m_playback->setSourcePlugins(ids);
+    emit sourcePluginsChanged();
+}
+
+void MusicApiService::setSourcePluginEnabled(int id, bool on)
+{
+    AppSettings::setValue(QStringLiteral("Plugins/source"), QString::number(id), on);
+    refreshSourcePlugins();
+}
+
+QString MusicApiService::importSourcePlugin(const QUrl &path)
+{
+    const QFileInfo info(path.toLocalFile());
+    if (!info.exists() || info.suffix().compare(QLatin1String("js"), Qt::CaseInsensitive) != 0)
+        return QStringLiteral("只能导入 .js 音源文件");
+    const QString dest = m_sourcesDir + QLatin1Char('/') + info.fileName();
+    QFile::remove(dest);
+    if (!QFile::copy(info.absoluteFilePath(), dest))
+        return QStringLiteral("导入失败");
+    m_scripts->reload();
+    return QString();
+}
+
+QString MusicApiService::removeSourcePlugin(int id)
+{
+    const QVariantList plugins = m_scripts->plugins();
+    for (const QVariant &entry : plugins) {
+        const QVariantMap map = entry.toMap();
+        if (map.value("id").toInt() != id)
+            continue;
+        const QString file = m_sourcesDir + QLatin1Char('/') + map.value("file").toString();
+        if (!QFile::remove(file))
+            return QStringLiteral("删除失败");
+        AppSettings::remove(QStringLiteral("Plugins/source"), QString::number(id));
+        m_scripts->reload();
+        return QString();
+    }
+    return QStringLiteral("插件不存在");
+}
+
+void MusicApiService::revealSourcePlugins()
+{
+    if (!m_sourcesDir.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_sourcesDir));
+}
+
+void MusicApiService::getMusicInfoAtQuality(const QString &hash, int type, int source,
+                                            int quality)
+{
+    const int resolved = resolveSource(source);
+    const int bounded = qBound(0, quality, 3);
+    SourceCredentials credentials = m_credentials.value(resolved);
+    credentials.quality = bounded;
+    if (MusicSource *provider = m_registry.source(resolved))
+        provider->applyCredentials(credentials);
+
+    const QString playHash = resolved == ApiSource::Kugou
+                                 ? m_qualityCache->resolve(hash, bounded)
+                                 : hash;
+    sendResolved(ApiAction::MusicInfo,
+                 {{ApiArg::Hash, playHash}, {ApiArg::Id, playHash}, {ApiArg::Type, type}},
+                 resolved, type != 2);
+
+    if (MusicSource *provider = m_registry.source(resolved))
+        provider->applyCredentials(m_credentials.value(resolved));
+}
+
 void MusicApiService::prefetchMusicInfo(const QString &hash, int source)
 {
     if (hash.isEmpty()) return;
@@ -538,7 +962,7 @@ void MusicApiService::getComments(const QString &hash, int page, int pageSize, i
 QString MusicApiService::qualityHashFor(const QVariantMap &song) const
 {
     QString base = song.value(ApiCommon::kHash).toString();
-    if (base.isEmpty()) base = song.value("favId").toString();
+    if (base.isEmpty()) base = song.value("songId").toString();
     if (base.isEmpty()) base = song.value("id").toString();
     if (m_soundQuality >= 2) {
         const QString sq = song.value(ApiCommon::kHashSq).toString();
@@ -577,13 +1001,21 @@ bool MusicApiService::downloadSong(const QVariantMap &song, int source)
 
 void MusicApiService::handleResult(const QString &action, const QVariant &data, int source)
 {
+    const QString prefix = action + QLatin1Char('|') + QString::number(source) + QLatin1Char('|');
+    for (auto it = m_inflight.begin(); it != m_inflight.end();) {
+        if (it.key().startsWith(prefix))
+            it = m_inflight.erase(it);
+        else
+            ++it;
+    }
+
     const QVariantMap message = data.toMap();
     const bool prefetch = action == ApiAction::MusicInfo
                           && message.value(ApiArg::Type).toInt() == 2;
     if (!prefetch)
         endRequest(action);
 
-    if (message.contains("error")) {
+    if (message.contains("error") && message.value("error").toInt() != 0) {
         qWarning() << "[api] 请求失败:" << action
                    << "error:" << message.value("error").toInt()
                    << "source:" << source;

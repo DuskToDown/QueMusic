@@ -5,7 +5,8 @@
 // 数据由宿主注入，改样式一律经 request（宿主白名单），因此可用同接口插件替换。
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
+import QtQuick.Templates
+
 import QtQuick.Shapes
 import QtQuick.Effects
 import QtMultimedia                  // 背景「视频」样式
@@ -419,19 +420,23 @@ Item {
         }
 
         function rebuild(): void {
+            fixedHAnime.running = false;
+            finalHAnime.running = false;
             let sum = 0
             const arr = [];
             for (let i = 0; i < lyricRep.count; i++) {
                 arr.push(sum);
                 const it = lyricRep.itemAt(i);
+                if (it) it.stopAnime();
                 const h = it ? it.height : 0;
                 heights[i] = h;
                 sum += h; // 累加下一行起点
             }
             prefixSum = arr;
+            const basicIndexY = prefixSum[currentLine];
             for (let i = 0; i < lyricRep.count; i++) {
-                const basicIndexY = prefixSum[currentLine];
-                if (lyricRep.itemAt(i)) lyricRep.itemAt(i).standY = Math.floor(prefixSum[i] - basicIndexY + lyricContent.height * lyricContent.alignPos);
+                const it = lyricRep.itemAt(i);
+                if (it) it.standY = Math.floor(prefixSum[i] - basicIndexY + lyricContent.height * lyricContent.alignPos);
             }
         }
 
@@ -464,7 +469,6 @@ Item {
                 property real standY: 0.0
                 y: standY + lyricContent.scrollOffset
 
-
                 SpringAnimator {
                     id: lyricAnime
                     target: lyricItem
@@ -472,6 +476,10 @@ Item {
                     duration: 460
                     bounce: 0.2 + Style.springValue * 0.05
                     autoStart: false
+                }
+
+                function stopAnime(): void {
+                    lyricAnime.running = false;
                 }
 
                 function animeTo(ty: real): void {
@@ -712,7 +720,7 @@ Item {
             onWheel: (event) => {
                 lyricContent.isUserScrolling = true;
                 scrollAnime.running = false;
-                const to = Math.max(Math.min(scrollAnime.to + event.angleDelta.y * 0.25 * Application.styleHints.wheelScrollLines,lyricContent.prefixSum[lyricContent.currentLine]),lyricContent.prefixSum[lyricContent.currentLine] - lyricContent.prefixSum[lyricRep.count - 1]);
+                const to = Math.max(Math.min(scrollAnime.to + event.angleDelta.y * Theme.wheelStep,lyricContent.prefixSum[lyricContent.currentLine]),lyricContent.prefixSum[lyricContent.currentLine] - lyricContent.prefixSum[lyricRep.count - 1]);
                 scrollAnime.to = to;
                 scrollAnime.running = true;
                 event.accepted = true;

@@ -3,22 +3,23 @@
 //
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Templates
 import QueMusic 1.0
-import QtQuick.Controls.Basic
 
 // 播放列表
 Popup {
     id: playList
+    parent: Overlay.overlay
     // 列表中： source：-1：本地 0.酷狗 1.网易云 2.哔哩哔哩 3.qq音乐
     property alias model: playListView.model
     property bool edit: false
     property int previewId: -1
+    property int pendingPlayIndex: -1
     readonly property bool previewing: previewId >= 0
     property string previewName: ""
 
     padding: 0
     margins: -1
-    parent: Overlay.overlay
     width: 360
     height: parent.height - 180
     x: parent.width - 380
@@ -166,9 +167,9 @@ Popup {
                 rightMargin: 12
                 bottomMargin: 8
                 boundsBehavior: Flickable.StopAtBounds
-                reuseItems: true
+                //reuseItems: true
                 model: Options.queue ? Options.queue.savedPlaylists : null
-                ScrollBar.vertical: ScrollBar {
+                QScrollBar.vertical: QScrollBar {
                     parent: listSaveView
                     anchors.top: listSaveView.top
                     anchors.right: listSaveView.right
@@ -236,7 +237,6 @@ Popup {
                                 radius: 16
                                 iconSize: 14
                                 buttonColor: "transparent"
-                                shadowEnabled: false
                                 iconCharacter: "\uf0e7"
                                 tipText: "加载"
                                 onClicked: playList.loadSaved(savedListRow.playlistId)
@@ -247,7 +247,6 @@ Popup {
                                 radius: 16
                                 iconSize: 14
                                 buttonColor: "transparent"
-                                shadowEnabled: false
                                 iconCharacter: "\uf005"
                                 tipText: "重命名"
                                 onClicked: {
@@ -262,7 +261,6 @@ Popup {
                                 radius: 16
                                 iconSize: 14
                                 buttonColor: "transparent"
-                                shadowEnabled: false
                                 iconCharacter: "\uf08e"
                                 hoverColor: "#cdfd8888"
                                 tipText: "删除"
@@ -310,6 +308,7 @@ Popup {
     }
     onAboutToHide: {
         playList.edit = false;
+        playList.pendingPlayIndex = -1;
         playList.exitPreview();
     }
 
@@ -321,6 +320,12 @@ Popup {
         function onPlaylistLoaded(listId, listName, listCount) {
             playList.exitPreview();
             Playback.saveQueue();
+            if (playList.pendingPlayIndex >= 0) {
+                const target = playList.pendingPlayIndex;
+                playList.pendingPlayIndex = -1;
+                if (target < Options.queue.count)
+                    Playback.playIndex(target);
+            }
             Options.warned("已加载播放列表「" + listName + "」，共 " + listCount + " 首", 1);
         }
         function onPlaylistRenamed(listId, listName) {
@@ -408,7 +413,6 @@ Popup {
             visible: !playList.previewing
             buttonColor: "transparent"
             tipText: "刷新与定位"
-            shadowEnabled: false
             onClicked: {
                 playListView.model = [];
                 playListView.model = Options.queue;
@@ -426,7 +430,6 @@ Popup {
             radius: 18
             buttonColor: playList.edit ? Theme.containColor : "transparent"
             tipText: "管理播放列表"
-            shadowEnabled: false
             onClicked: {
                 playList.edit = !playList.edit
             }
@@ -440,7 +443,6 @@ Popup {
             radius: 18
             iconSize: Style.texticon + 2
             buttonColor: "transparent"
-            shadowEnabled: false
             onClicked: {
                 playList.close();
             }
@@ -460,12 +462,12 @@ Popup {
             rightMargin: 12
             bottomMargin: 12
             property int scrollToY: playListView.contentY
-            reuseItems: true
+            //reuseItems: true
             move: Transition { NumberAnimation { properties: "y"; duration: 200; easing.type: Easing.OutCubic } }
             moveDisplaced: Transition { NumberAnimation { properties: "y"; duration: 200; easing.type: Easing.OutCubic } }
 
             WheelHandler {
-                property real scrollMultiplier: Application.styleHints.wheelScrollLines / 4
+                property real scrollMultiplier: Theme.wheelStep
                 onWheel: (event) => {
                     playListView.scrollToY = Math.max(-4, Math.min(playListView.scrollToY - (event.angleDelta.y * scrollMultiplier), playListView.contentHeight - playListView.height + 12))
                     listViewAnime.running = false
@@ -486,12 +488,12 @@ Popup {
                 id: listfile
                 required property int index
                 required property string name
-                required property string songer
+                required property string artist
                 required property string path
                 required property int source
                 // 复用时清掉上一行残留的悬停态
                 readonly property string songName: listfile.name || ""
-                readonly property string songArtist: listfile.songer || ""
+                readonly property string songArtist: listfile.artist || ""
                 readonly property bool isCurrent: !playList.previewing && Options.queue.playListIndex === listfile.index
                 height: 60
                 width: ListView.view.width - 12
@@ -539,8 +541,7 @@ Popup {
                 Row {
                     anchors.right: parent.right
                     anchors.rightMargin: 10
-                    opacity: playList.previewing ? 1
-                             : (playListArea.containsMouse || playDelete.hovered ? 0 : 1)
+                    opacity: playList.previewing ? 1 : (hoverArea.hovered ? 0 : 1)
                     Behavior on opacity { NumberAnimation { duration: 80 } }
                     spacing: 5
                     z: 3
@@ -557,88 +558,86 @@ Popup {
                     }
                 }
 
-                MouseArea {
-                    z: 1
-                    id: playListArea
+                Rectangle {
+                    id: listHover
                     anchors.fill: parent
-                    hoverEnabled: true
-                    onEntered: listHover.opacity = 1
-                    onExited: listHover.opacity = 0
-                    // 本地/在线/WebDAV 统一由 Playback 判定
-                    onClicked: {
-                        if (playList.previewing) return
-                        Options.queue.playListIndex = listfile.index
-                        Playback.playIndex(listfile.index)
+                    radius: Style.labelRadius
+                    color: Theme.hoverColor
+                    opacity: hoverArea.hovered ? 1 : 0
+                    z: 2
+                    Behavior on opacity { NumberAnimation { duration: 80 } }
+                    TapHandler {
+                        gesturePolicy: TapHandler.WithinBounds
+                        onTapped: {
+                            // 预览态：点哪首就加载对应保存列表并播放该位置
+                            if (playList.previewing) {
+                                playList.pendingPlayIndex = listfile.index;
+                                playList.loadSaved(playList.previewId);
+                                return;
+                            }
+                            // 按 path 重新查下标，避免 delegate 复用后的 index 过期
+                            const at = Options.queue.indexOfPath(listfile.path)
+                            const target = at >= 0 ? at : listfile.index
+                            Options.queue.playListIndex = target
+                            Playback.playIndex(target);
+                        }
                     }
-
-                    Rectangle {
-                        id: listHover
-                        anchors.fill: parent
-                        radius: Style.labelRadius
-                        color: Theme.hoverColor
-                        opacity: 0
-                        visible: opacity > 0
-                        z: 2
-                        Behavior on opacity { NumberAnimation { duration: 80 } }
-                        SButton {
-                            id: playNext
-                            visible: !playList.previewing
-                            iconCharacter: "\uf0d9"
-                            x: parent.width - 132
-                            y: 12
-                            width: 36
-                            height: 36
-                            radius: 36
-                            buttonColor: "transparent"
-                            hoverColor: Qt.rgba(0.5, 0.5, 0.5, 0.5)
-                            shadowEnabled: false
-                            tipText: "下一首播放"
-                            onClicked: {
-                                const cur = Options.queue.playListIndex
-                                if (listfile.index === cur) return
-                                // 已在队列里就走移动，moveTo 会收紧越界下标并带着当前播放行一起挪
-                                Options.queue.moveTo(listfile.index, cur + 1)
-                                Options.warned("已设为下一首", 1)
-                            }
+                    HoverHandler {
+                        id: hoverArea
+                    }
+                    SButton {
+                        id: playNext
+                        visible: !playList.previewing
+                        iconCharacter: "\uf0d9"
+                        x: parent.width - 132
+                        y: 12
+                        width: 36
+                        height: 36
+                        radius: 36
+                        buttonColor: "transparent"
+                        tipText: "下一首播放"
+                        onClicked: {
+                            const cur = Options.queue.playListIndex
+                            if (listfile.index === cur) return
+                            // 已在队列里就走移动，moveTo 会收紧越界下标并带着当前播放行一起挪
+                            Options.queue.moveTo(listfile.index, cur + 1)
+                            Options.warned("已设为下一首", 1)
                         }
-                        SButton {
-                            id: playMenu
-                            visible: !playList.previewing
-                            iconCharacter: "\uf0c8"
-                            x: parent.width - 94
-                            y: 12
-                            width: 36
-                            height: 36
-                            radius: 36
-                            buttonColor: "transparent"
-                            hoverColor: Qt.rgba(0.5, 0.5, 0.5, 0.5)
-                            shadowEnabled: false
-                            tipText: "收藏"
-                            onClicked: {
-                                if (listfile.source === -1) { Options.warned("本地歌曲请使用本地收藏", 0); return }
-                                Options.favPicker.show({ id: listfile.path, title: listfile.name,
-                                                         artist: listfile.songer, cover: "",
-                                                         source: listfile.source, duration: 0 })
-                            }
+                    }
+                    SButton {
+                        id: playMenu
+                        visible: !playList.previewing
+                        iconCharacter: "\uf0c8"
+                        x: parent.width - 94
+                        y: 12
+                        width: 36
+                        height: 36
+                        radius: 36
+                        buttonColor: "transparent"
+                        tipText: "收藏"
+                        onClicked: {
+                            if (listfile.source === -1) { Options.warned("本地歌曲请使用本地收藏", 0); return }
+                            Options.favPicker.show({ id: listfile.path, title: listfile.name,
+                                                     artist: listfile.artist, cover: "",
+                                                     source: listfile.source, duration: 0 })
                         }
-                        SButton {
-                            id: playDelete
-                            visible: !playList.previewing
-                            iconCharacter: "\uf08e"
-                            x: parent.width - 56
-                            y: 12
-                            width: 36
-                            height: 36
-                            radius: 36
-                            buttonColor: "transparent"
-                            hoverColor: Qt.rgba(1.0, 0.5, 0.5, 0.8)
-                            shadowEnabled: false
-                            tipText: "移除"
-                            onClicked: {
-                                // 下标由模型自己维护，这里不再手动加减
-                                if (Options.queue.playListIndex !== listfile.index)
-                                    Options.queue.remove(listfile.index, 1);
-                            }
+                    }
+                    SButton {
+                        id: playDelete
+                        visible: !playList.previewing
+                        iconCharacter: "\uf08e"
+                        x: parent.width - 56
+                        y: 12
+                        width: 36
+                        height: 36
+                        radius: 36
+                        buttonColor: "transparent"
+                        hoverColor: Qt.rgba(1.0, 0.5, 0.5, 0.8)
+                        tipText: "移除"
+                        onClicked: {
+                            // 下标由模型自己维护，这里不再手动加减
+                            if (Options.queue.playListIndex !== listfile.index)
+                                Options.queue.remove(listfile.index, 1);
                         }
                     }
                 }

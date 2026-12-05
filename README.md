@@ -9,7 +9,7 @@
   <img alt="Qt" src="https://img.shields.io/badge/Qt-6.10.3-41CD52?style=flat-square">
   <img alt="Language" src="https://img.shields.io/badge/Language-C%2B%2B20%20%7C%20QML-orange?style=flat-square">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/Version-0.7.2-informational?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/Version-0.8.1-informational?style=flat-square">
   <img alt="Stars" src="https://img.shields.io/github/stars/BroNekoX/QueMusic?style=flat-square">
   <img alt="Release" src="https://img.shields.io/github/v/release/BroNekoX/QueMusic?style=flat-square">
   <img alt="CI" src="https://github.com/BroNekoX/QueMusic/actions/workflows/ci.yml/badge.svg">
@@ -125,17 +125,22 @@ QueMusic 基于SqueUI组件库，SqueUI拥有极致精简的框架，强大的�
 
 ## Que Plugins —— 界面里能换的、能加的，都是插件
 
-**一个文件夹就是一个插件**，放进插件目录即被扫描到，不用编译、不用改主程序；设置 → 插件里安装 / 启用 / 删除。
-插件只拿到宿主注入的契约，不需要（也不应该）访问应用内部接口。
+**一个文件夹就是一个插件**，放进插件目录即被扫描到，不用编译、不用改主程序；设置 → 插件里导入 ZIP / 启用 / 删除。
+`info.json` 里的 `type` 决定用途：`"lyrics"` 或 `"function"`（缺省按旧目录 lyrics / function 推断，旧插件不用改动目录结构）。
 
 - **歌词界面插件** — 换掉沉浸播放页的歌词界面（内置「默认 / 自由 / 3D」也跑在同一套契约上）：
   宿主按契约注入播放进度、歌词数据与配色，插件只负责呈现；同时只用一个，播放页左上角第二个按钮随时切换，
   选中项跨启动保留
-- **功能插件** — 往界面里加东西：标题栏、底栏、侧栏底部、整窗覆盖层都是开放的扩展点，
-  插件用 `api.mount()` 挂自己的按钮或面板（传 `Component` 或 url 都行），可以同时启用多个；
-  停用/卸载时宿主回收插件挂出来的一切，插件出错会被自动停用
+- **功能插件** — 宿主给每个启用的插件起一个 `Loader`，插件根声明 `property QtObject api` 就能拿到
+  `api.hostWindow` / `api.hostTitleBar` / `api.hostPlayerBar` / `api.hostSidebar` / `api.hostOverlay`；
+  界面用 `api.attach(api.hostSidebar, 组件)` 挂上去（停用自动回收），或直接锚定在整窗层里；可同时启用多个，
+  加载失败自动停用
 - **都写得简单** — `info.json` + 入口 QML 即可；`import QueMusic 1.0` 就能用 `Style` / `Playback` / `SButton`
   这些公开单例与组件（歌词界面插件也支持逐字 `info` 与翻译 `translateModel` 两条数据通道）
+
+- **插件市场** — 设置 → 插件 → 插件市场：从远程 `index.json` 拉列表，按「推荐 / 最新 / 歌词界面 / 功能 / 音乐源」分类浏览，一键下载安装 / 更新；
+  服务器地址在「市场设置」里改，默认 `http://8.133.18.144/`（索引 `…/market/index.json`）。
+  市场目录用 `python tools/market/build_market.py` 从插件仓库生成，见 [tools/market/README.md](tools/market/README.md)
 
 官方插件仓库与开发规范（含可直接安装的示例插件）：
 
@@ -197,12 +202,17 @@ clone 时忘了带子模块就补一句 `git submodule update --init --recursive
 
 用到的东西：Qt 6.10.3、C++20、QML、FFmpeg、TagLib、SQLite、Crypto++、QWindowKit。Release 开了 LTO 和 PCH，QML 走 `qmlcachegen` 预编译。
 
+### 发布包体积
+
+Release 默认剥离 exe 符号表（`QUEMUSIC_STRIP_SYMBOLS`）并精简 Qt 运行时（`QUEMUSIC_SLIM_RUNTIME`，清单见 [cmake/slim_deployment.cmake](cmake/slim_deployment.cmake)），Windows 下 150 MB → 107 MB。调试其它 Controls 样式或需要保留符号时，配置里关掉对应开关。
+
 ## 目录
 
 ```
 QueMusic/
 ├── main.cpp / main.qml       入口
-├── cpp/                      C++ 后端：音频引擎、曲库、下载、账号、日志
+├── cpp/                      C++ 模块：音频引擎、曲库、下载、账号、日志
+├── widgets/                      C++ 主后端
 ├── api/                      在线音源框架：酷狗 / 网易云 / B站 / QQ音乐 / Spotify / Apple Music + JS 音源插件
 ├── components/               自研 QML 组件
 ├── layout/  pages/  centers/ 布局、普通页面、沉浸播放页
@@ -280,4 +290,4 @@ QueMusic 官方版本始终保持开源与永久免费，没有任何 Pro、Ultr
 
 ---
 
-<sub>最后更新：2026-11-4 · v0.7.2</sub>
+<sub>最后更新：2026-11-26 · v0.8.1</sub>

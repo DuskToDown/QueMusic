@@ -2,6 +2,10 @@
 // Copyright (c) 2025-2026 QueMusic Contributors
 #include "plugins/PluginStore.h"
 
+#include "plugins/ZipReader.h"
+
+#include "AppSettings.h"
+
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -10,42 +14,91 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUrl>
+
+#include <utility>
 
 namespace {
 
-// 读取单个插件目录；缺 info.json / 入口不存在 / apiVersion 不匹配都跳过，避免装坏插件后崩启动
-QVariantMap readPlugin(const QString &path, int apiVersion)
+constexpr int kApiVersion = 1;
+const QString kDefaultLyrics = QStringLiteral("builtin.default");
+
+QString pluginDataRoot()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+}
+
+QVariantMap makeBuiltin(const QString &id, const QString &name, const QString &source)
+{
+    return {
+        {QStringLiteral("id"), QStringLiteral("builtin.") + id},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("author"), QStringLiteral("QueMusic")},
+        {QStringLiteral("version"), QString()},
+        {QStringLiteral("description"), QStringLiteral("内置歌词界面")},
+        {QStringLiteral("type"), QStringLiteral("lyrics")},
+        {QStringLiteral("source"), source},
+        {QStringLiteral("preview"), QString()},
+        {QStringLiteral("path"), QString()},
+        {QStringLiteral("builtin"), true},
+    };
+}
+
+QVariantList builtinLyrics()
+{
+    return {
+        makeBuiltin(QStringLiteral("default"), QStringLiteral("默认"), QStringLiteral("qrc:/QueMusic/layout/MainLyric.qml")),
+        makeBuiltin(QStringLiteral("free"), QStringLiteral("自由"), QStringLiteral("qrc:/QueMusic/lyricsui/LyricsFree.qml")),
+        makeBuiltin(QStringLiteral("3d(Beta)"), QStringLiteral("3D(Beta)"), QStringLiteral("qrc:/QueMusic/lyricsui/Lyrics3D.qml")),
+    };
+}
+
+QJsonObject readInfo(const QString &path)
 {
     QFile file(path + QStringLiteral("/info.json"));
     if (!file.open(QIODevice::ReadOnly))
         return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
 
-    const QJsonObject info = QJsonDocument::fromJson(file.readAll()).object();
-    if (info.value(QStringLiteral("apiVersion")).toInt(1) != apiVersion)
+QVariantMap readPlugin(const QString &path, const QString &fallbackType)
+{
+    const QJsonObject info = readInfo(path);
+    if (info.isEmpty() || info.value(QStringLiteral("apiVersion")).toInt(1) != kApiVersion)
         return {};
 
-    const QString entryPath = QDir(path).absoluteFilePath(
+    const QString entry = QDir(path).absoluteFilePath(
         info.value(QStringLiteral("entry")).toString(QStringLiteral("plugin.qml")));
-    if (!QFileInfo::exists(entryPath))
+    if (!QFileInfo::exists(entry))
         return {};
 
-    const QString previewPath = QDir(path).absoluteFilePath(
-        info.value(QStringLiteral("preview")).toString(QStringLiteral("info.png")));
+    QString type = info.value(QStringLiteral("type")).toString().toLower();
+    if (type == QStringLiteral("music") || type == QStringLiteral("sources"))
+        type = QStringLiteral("source");
+    if (type != QStringLiteral("lyrics") && type != QStringLiteral("function")
+        && type != QStringLiteral("source"))
+        type = fallbackType;
 
-    QVariantMap plugin;
-    plugin.insert(QStringLiteral("id"), QFileInfo(path).fileName());
-    plugin.insert(QStringLiteral("name"), info.value(QStringLiteral("name")).toString(QFileInfo(path).fileName()));
-    plugin.insert(QStringLiteral("author"), info.value(QStringLiteral("author")).toString());
-    plugin.insert(QStringLiteral("version"), info.value(QStringLiteral("version")).toString());
-    plugin.insert(QStringLiteral("description"), info.value(QStringLiteral("description")).toString());
-    plugin.insert(QStringLiteral("source"), QUrl::fromLocalFile(entryPath).toString());
-    plugin.insert(QStringLiteral("preview"),
-                  QFileInfo::exists(previewPath) ? QUrl::fromLocalFile(previewPath).toString() : QString());
-    plugin.insert(QStringLiteral("path"), path);
-    plugin.insert(QStringLiteral("builtin"), false);
-    return plugin;
+    const QString preview = QDir(path).absoluteFilePath(
+        info.value(QStringLiteral("preview")).toString(QStringLiteral("info.png")));
+    const QString id = QFileInfo(path).fileName();
+
+    return {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("name"), info.value(QStringLiteral("name")).toString(id)},
+        {QStringLiteral("author"), info.value(QStringLiteral("author")).toString()},
+        {QStringLiteral("version"), info.value(QStringLiteral("version")).toString()},
+        {QStringLiteral("description"), info.value(QStringLiteral("description")).toString()},
+        {QStringLiteral("type"), type},
+        {QStringLiteral("source"), QUrl::fromLocalFile(entry).toString()},
+        {QStringLiteral("preview"), QFileInfo::exists(preview) ? QUrl::fromLocalFile(preview).toString() : QString()},
+        {QStringLiteral("path"), path},
+        {QStringLiteral("builtin"), false},
+    };
 }
 
 bool copyFolder(const QString &from, const QString &to)
@@ -53,109 +106,284 @@ bool copyFolder(const QString &from, const QString &to)
     if (!QDir().mkpath(to))
         return false;
     QDirIterator it(from, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    const QDir base(from);
     while (it.hasNext()) {
         const QString src = it.next();
-        const QString rel = QDir(from).relativeFilePath(src);
-        const QString dst = to + QLatin1Char('/') + rel;
+        const QString dst = to + QLatin1Char('/') + base.relativeFilePath(src);
         if (QFileInfo(src).isDir()) {
             if (!QDir().mkpath(dst))
                 return false;
-        } else {
-            QDir().mkpath(QFileInfo(dst).absolutePath());
-            if (QFile::exists(dst))
-                QFile::remove(dst);
-            if (!QFile::copy(src, dst))
-                return false;
+            continue;
         }
+        if (!QDir().mkpath(QFileInfo(dst).absolutePath()))
+            return false;
+        if (QFile::exists(dst) && !QFile::remove(dst))
+            return false;
+        if (!QFile::copy(src, dst))
+            return false;
     }
     return true;
 }
 
 } // namespace
 
-PluginStore::PluginStore(QString kind, QString folder, QObject *parent)
+PluginStore::PluginStore(QObject *parent)
     : QObject(parent)
-    , m_kind(std::move(kind))
-    , m_folder(std::move(folder))
 {
+    load();
+    m_lyricsId = AppSettings::value(QStringLiteral("Plugins"), QStringLiteral("lyrics"), kDefaultLyrics).toString();
+    rebuild();
 }
 
-QString PluginStore::writableRoot() const
+PluginStore *PluginStore::create(QQmlEngine *, QJSEngine *)
 {
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-           + QStringLiteral("/plugins/") + m_folder;
+    return instance();
+}
+
+PluginStore *PluginStore::instance()
+{
+    static PluginStore *const store = new PluginStore();
+    return store;
+}
+
+QString PluginStore::pluginsRoot()
+{
+    return pluginDataRoot() + QStringLiteral("/plugins");
 }
 
 QString PluginStore::dir() const
 {
-    return QDir::toNativeSeparators(writableRoot());
+    return QDir::toNativeSeparators(pluginsRoot());
+}
+
+QString PluginStore::sanitizeId(const QString &raw)
+{
+    QString id = raw.trimmed();
+    id.remove(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]")));
+    while (id.startsWith(QLatin1Char('.')))
+        id.remove(0, 1);
+    if (id.size() > 64)
+        id.truncate(64);
+    return id;
 }
 
 void PluginStore::load()
 {
-    QVariantList list = builtinPlugins();
-    QStringList seen;
-    seen.reserve(list.size());
-    for (const QVariant &item : std::as_const(list))
-        seen << item.toMap().value(QStringLiteral("id")).toString();
+    m_all.clear();
 
-    // 用户目录优先；可执行文件旁的 plugins/<folder> 便于开发期直接放插件调试
-    const QStringList roots{
-        writableRoot(),
-        QCoreApplication::applicationDirPath() + QStringLiteral("/plugins/") + m_folder
+    const QString userRoot = pluginsRoot();
+    const QString exeRoot = QCoreApplication::applicationDirPath() + QStringLiteral("/plugins");
+
+    struct Root { QString path; QString type; };
+    const Root roots[] = {
+        {userRoot, QStringLiteral("function")},
+        {userRoot + QStringLiteral("/lyrics"), QStringLiteral("lyrics")},
+        {userRoot + QStringLiteral("/function"), QStringLiteral("function")},
+        {exeRoot, QStringLiteral("function")},
+        {exeRoot + QStringLiteral("/lyrics"), QStringLiteral("lyrics")},
+        {exeRoot + QStringLiteral("/function"), QStringLiteral("function")},
     };
-    for (const QString &root : roots) {
-        const QFileInfoList dirs = QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+
+    QSet<QString> seen;
+    for (const Root &root : roots) {
+        const QFileInfoList dirs = QDir(root.path).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
         for (const QFileInfo &entry : dirs) {
-            const QVariantMap plugin = readPlugin(entry.absoluteFilePath(), apiVersion());
+            const QString folder = entry.fileName();
+            if (folder.startsWith(QLatin1Char('.')) || folder == QLatin1String("lyrics")
+                || folder == QLatin1String("function"))
+                continue;
+            const QVariantMap plugin = readPlugin(entry.absoluteFilePath(), root.type);
             if (plugin.isEmpty())
                 continue;
             const QString id = plugin.value(QStringLiteral("id")).toString();
-            if (seen.contains(id))
+            if (id.isEmpty() || seen.contains(id))
                 continue;
-            seen << id;
-            list.append(plugin);
+            seen.insert(id);
+            m_all << plugin;
         }
     }
-    m_plugins = list;
 }
 
-// 插件数很少（十几个量级），线性查找比额外维护 id → 下标映射更省
+void PluginStore::rebuild()
+{
+    m_lyrics = builtinLyrics();
+    m_functions.clear();
+    m_byId.clear();
+
+    for (const QVariant &item : std::as_const(m_all)) {
+        const QVariantMap plugin = item.toMap();
+        const QString id = plugin.value(QStringLiteral("id")).toString();
+        m_byId.insert(id, plugin);
+
+        const QString type = plugin.value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("lyrics"))
+            m_lyrics << item;
+        else if (type != QStringLiteral("source"))
+            m_functions << item;
+    }
+    for (const QVariant &item : std::as_const(m_lyrics)) {
+        const QVariantMap plugin = item.toMap();
+        const QString id = plugin.value(QStringLiteral("id")).toString();
+        if (!m_byId.contains(id))
+            m_byId.insert(id, plugin);
+    }
+
+    if (!m_byId.contains(m_lyricsId))
+        m_lyricsId = kDefaultLyrics;
+
+    recomputeActive();
+    refreshLyrics();
+}
+
+void PluginStore::recomputeActive()
+{
+    m_active.clear();
+    m_enabled.clear();
+    m_enabled.reserve(m_functions.size());
+    for (const QVariant &item : std::as_const(m_functions)) {
+        const QVariantMap plugin = item.toMap();
+        const QString id = plugin.value(QStringLiteral("id")).toString();
+        if (!AppSettings::value(QStringLiteral("Plugins/function"), id, true).toBool())
+            continue;
+        m_enabled << id;
+        m_active << item;
+    }
+}
+
+void PluginStore::refreshLyrics()
+{
+    m_lyricsSource = m_byId.value(m_lyricsId).value(QStringLiteral("source")).toString();
+}
+
 bool PluginStore::find(const QString &id, QVariantMap *info) const
 {
-    for (const QVariant &item : m_plugins) {
-        const QVariantMap plugin = item.toMap();
-        if (plugin.value(QStringLiteral("id")).toString() != id)
-            continue;
-        if (info)
-            *info = plugin;
-        return true;
-    }
-    return false;
+    const auto it = m_byId.constFind(id);
+    if (it == m_byId.constEnd())
+        return false;
+    if (info)
+        *info = it.value();
+    return true;
+}
+
+bool PluginStore::installed(const QString &id) const
+{
+    const auto it = m_byId.constFind(id);
+    return it != m_byId.constEnd() && !it.value().value(QStringLiteral("builtin")).toBool();
+}
+
+QString PluginStore::versionOf(const QString &id) const
+{
+    return m_byId.value(id).value(QStringLiteral("version")).toString();
 }
 
 void PluginStore::rescan()
 {
     load();
-    emit pluginsChanged();
+    rebuild();
+    emit changed();
+    emit enabledChanged();
+    emit lyricsChanged();
 }
 
-QString PluginStore::install(const QString &folder)
+void PluginStore::setEnabled(const QString &id, bool on)
 {
-    const QString from = QUrl::fromUserInput(folder).toLocalFile();
-    if (!QFileInfo(from).isDir())
-        return QStringLiteral("请选择插件文件夹");
-    if (!QFileInfo::exists(from + QStringLiteral("/info.json")))
-        return QStringLiteral("文件夹里没有 info.json，不像是") + m_kind;
+    if (id.isEmpty() || !m_byId.contains(id) || m_enabled.contains(id) == on)
+        return;
+    AppSettings::setValue(QStringLiteral("Plugins/function"), id, on);
+    AppSettings::sync();
+    recomputeActive();
+    emit enabledChanged();
+}
 
-    const QString to = writableRoot() + QLatin1Char('/') + QFileInfo(from).fileName();
-    if (QDir::cleanPath(from) != QDir::cleanPath(to)) {
-        if (to.startsWith(QDir::cleanPath(from) + QLatin1Char('/')))
-            return QStringLiteral("不能把插件装到它自己的子目录里");
-        if (QFileInfo::exists(to) && !QDir(to).removeRecursively())
-            return QStringLiteral("无法覆盖同名插件，请先删除");
-        if (!copyFolder(from, to))
-            return QStringLiteral("复制插件文件失败");
+void PluginStore::selectLyrics(const QString &id)
+{
+    const QVariantMap plugin = m_byId.value(id);
+    if (id == m_lyricsId || plugin.value(QStringLiteral("type")).toString() != QStringLiteral("lyrics"))
+        return;
+    m_lyricsId = id;
+    refreshLyrics();
+    AppSettings::setValue(QStringLiteral("Plugins"), QStringLiteral("lyrics"), id);
+    AppSettings::sync();
+    emit lyricsChanged();
+}
+
+QString PluginStore::installInto(const QString &folder, const QString &id)
+{
+    const QString root = pluginsRoot();
+    if (!QDir().mkpath(root))
+        return QStringLiteral("无法创建插件目录");
+    const QString to = root + QLatin1Char('/') + id;
+    if (QFileInfo::exists(to) && !QDir(to).removeRecursively())
+        return QStringLiteral("无法覆盖同名插件，请先删除");
+    if (!QDir().rename(folder, to))
+        return QStringLiteral("无法写入插件目录");
+    return {};
+}
+
+QString PluginStore::installZip(const QString &path)
+{
+    QString local = path;
+    const QUrl url(path);
+    if (url.isLocalFile())
+        local = url.toLocalFile();
+    QFile file(local);
+    if (!file.open(QIODevice::ReadOnly))
+        return QStringLiteral("无法打开插件包");
+    return installArchive(file.readAll(), QFileInfo(local).completeBaseName());
+}
+
+QString PluginStore::installArchive(const QByteArray &archive, const QString &idHint)
+{
+    if (archive.isEmpty())
+        return QStringLiteral("插件包为空");
+
+    const QString root = pluginsRoot();
+    if (!QDir().mkpath(root))
+        return QStringLiteral("无法创建插件目录");
+
+    QTemporaryDir temp(root + QStringLiteral("/.unpack-XXXXXX"));
+    if (!temp.isValid())
+        return QStringLiteral("无法创建临时目录");
+
+    const QString raw = temp.filePath(QStringLiteral("pkg"));
+    QDir().mkpath(raw);
+    QString error;
+    if (!ZipReader::extract(archive, raw, &error))
+        return QStringLiteral("解压失败：%1").arg(error);
+
+    QString source = raw;
+    if (!QFileInfo::exists(raw + QStringLiteral("/info.json"))) {
+        source.clear();
+        const QFileInfoList dirs = QDir(raw).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &dir : dirs) {
+            if (QFileInfo::exists(dir.absoluteFilePath() + QStringLiteral("/info.json"))) {
+                source = dir.absoluteFilePath();
+                break;
+            }
+        }
+    }
+    if (source.isEmpty() || !QFileInfo::exists(source + QStringLiteral("/info.json")))
+        return QStringLiteral("插件包里没有 info.json");
+
+    QString id = sanitizeId(idHint);
+    if (id.isEmpty() && source != raw)
+        id = sanitizeId(QFileInfo(source).fileName());
+    if (id.isEmpty())
+        id = sanitizeId(readInfo(source).value(QStringLiteral("id")).toString());
+    if (id.isEmpty())
+        return QStringLiteral("插件 id 无效");
+
+    const QString stage = root + QStringLiteral("/.install-") + id;
+    QDir(stage).removeRecursively();
+    if (!copyFolder(source, stage)) {
+        QDir(stage).removeRecursively();
+        return QStringLiteral("复制插件文件失败");
+    }
+
+    const QString result = installInto(stage, id);
+    if (!result.isEmpty()) {
+        QDir(stage).removeRecursively();
+        return result;
     }
     rescan();
     return {};
@@ -167,9 +395,18 @@ QString PluginStore::remove(const QString &id)
     if (!find(id, &plugin))
         return QStringLiteral("插件不存在");
     if (plugin.value(QStringLiteral("builtin")).toBool())
-        return QStringLiteral("内置") + m_kind + QStringLiteral("不能删除");
-    if (!QDir(plugin.value(QStringLiteral("path")).toString()).removeRecursively())
+        return QStringLiteral("内置插件不能删除");
+
+    const QString path = plugin.value(QStringLiteral("path")).toString();
+    if (path.isEmpty() || !QDir(path).removeRecursively())
         return QStringLiteral("删除插件目录失败");
+
+    if (m_lyricsId == id) {
+        m_lyricsId = kDefaultLyrics;
+        AppSettings::setValue(QStringLiteral("Plugins"), QStringLiteral("lyrics"), m_lyricsId);
+    }
+    AppSettings::remove(QStringLiteral("Plugins/function"), id);
+    AppSettings::sync();
     rescan();
     return {};
 }
@@ -181,7 +418,7 @@ void PluginStore::reveal(const QString &id)
         QDesktopServices::openUrl(QUrl::fromLocalFile(plugin.value(QStringLiteral("path")).toString()));
         return;
     }
-    const QString root = writableRoot();
+    const QString root = pluginsRoot();
     QDir().mkpath(root);
     QDesktopServices::openUrl(QUrl::fromLocalFile(root));
 }

@@ -4,12 +4,11 @@
 // WebDAV 分页：服务器列表 + 目录浏览（视觉与「我的文件夹 / 本地文件夹」一致）
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
+
 import QueMusic 1.0
 
 Item {
     id: root
-
 
     property bool browsing: false        // false = 服务器列表，true = 目录浏览
     property string serverName: ""
@@ -17,10 +16,27 @@ Item {
 
     WebDavModel { id: browser }
 
+    Connections {
+        target: WebDav
+        function onTestFinished(id, ok, message) {
+            Options.warned(message, ok ? 1 : 2)
+        }
+    }
+
+    Connections {
+        target: browser
+        function onStateChanged() {
+            if (browser.serverId && browser.dirUrl)
+                WebDav.rememberDir(browser.serverId, browser.dirUrl)
+        }
+    }
+
     function openServer(server: var): void {
         root.serverName = server.name || server.url;
         root.browsing = true;
-        browser.openServer(server.id, WebDav.authHeader(server.id), server.url);
+        const last = WebDav.lastDir(server.id)
+        browser.openServer(server.id, WebDav.authHeader(server.id), server.url,
+                           last && last.indexOf(server.url) === 0 ? last : "");
     }
 
     function openForm(server: var): void {
@@ -146,7 +162,7 @@ Item {
                 anchors.fill: parent
                 radius: Style.labelRadius
                 color: Theme.hoverColor
-                opacity: serverArea.containsMouse ? 1 : 0
+                opacity: serverArea.hovered ? 1 : 0
                 z: 1
                 Behavior on opacity { NumberAnimation { duration: 80 } }
             }
@@ -170,7 +186,7 @@ Item {
                 }
             }
 
-            Label {
+            Text {
                 x: 80
                 z: 3
                 width: parent.width / 2 - 108
@@ -182,7 +198,7 @@ Item {
                 font.pixelSize: Style.textmain
                 verticalAlignment: Text.AlignVCenter
             }
-            Label {
+            Text {
                 x: parent.width / 2 - 24
                 z: 2
                 width: parent.width / 2 - 120
@@ -194,46 +210,53 @@ Item {
                 verticalAlignment: Text.AlignVCenter
             }
 
-            MouseArea {
+            TapHandler {
+                gesturePolicy: TapHandler.WithinBounds
+                onTapped: root.openServer(listServer.modelData);
+            }
+            HoverHandler {
                 id: serverArea
-                anchors.fill: parent
-                hoverEnabled: true
-                onClicked: root.openServer(listServer.modelData)
+            }
 
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 20
-                    spacing: 2
-                    z: 2
-                    y: 12
+            Row {
+                anchors.right: parent.right
+                anchors.rightMargin: 20
+                spacing: 2
+                z: 2
+                y: 12
+                height: 36
+                SButton {
+                    iconCharacter: "\uf09e"
+                    width: 36
                     height: 36
-                    SButton {
-                        iconCharacter: "\uf005"
-                        width: 36
-                        height: 36
-                        radius: 18
-                        buttonColor: "transparent"
-                        hoverColor: Qt.rgba(0.5,0.5,0.5,0.2)
-                        shadowEnabled: false
-                        tipText: "编辑服务器"
-                        onClicked: root.openForm(listServer.modelData)
-                    }
-                    SButton {
-                        iconCharacter: "\uf08e"
-                        width: 36
-                        height: 36
-                        radius: 18
-                        buttonColor: "transparent"
-                        hoverColor: Qt.rgba(1.0,0.5,0.5,0.8)
-                        shadowEnabled: false
-                        tipText: "删除服务器"
-                        onClicked: root.deleteServer(listServer.modelData)
-                    }
+                    radius: 18
+                    buttonColor: "transparent"
+                    tipText: "测试连接"
+                    onClicked: WebDav.testServer(listServer.modelData.id)
+                }
+                SButton {
+                    iconCharacter: "\uf005"
+                    width: 36
+                    height: 36
+                    radius: 18
+                    buttonColor: "transparent"
+                    tipText: "编辑服务器"
+                    onClicked: root.openForm(listServer.modelData)
+                }
+                SButton {
+                    iconCharacter: "\uf08e"
+                    width: 36
+                    height: 36
+                    radius: 18
+                    buttonColor: "transparent"
+                    hoverColor: Qt.rgba(1.0,0.5,0.5,0.8)
+                    tipText: "删除服务器"
+                    onClicked: root.deleteServer(listServer.modelData)
                 }
             }
         }
 
-        Label {
+        Text {
             anchors.centerIn: parent
             visible: WebDav.servers.length === 0
             text: "还没有 WebDAV 服务器，点右上角「新建服务器」接入网盘音乐目录"
@@ -294,12 +317,8 @@ Item {
                 height: 44
                 visible: !listDir.isDir
                 // 落地过就有同目录封面可用；没落地先用占位图（远端封面要带鉴权头，QML 加载不了）
-                image: listDir.localCover !== "" ? listDir.localCover
-                                                : "qrc:/QueMusic/resources/app/musicpic.png"
-                radius1: 10
-                radius2: 10
-                radius3: 10
-                radius4: 10
+                image: listDir.localCover
+                radius: 10
             }
 
             Rectangle {
@@ -326,12 +345,12 @@ Item {
                 anchors.fill: parent
                 radius: Style.labelRadius
                 color: Theme.hoverColor
-                opacity: dirArea.containsMouse ? 1 : 0
+                opacity: dirArea.hovered ? 1 : 0
                 z: 1
                 Behavior on opacity { NumberAnimation { duration: 80 } }
             }
 
-            Label {
+            Text {
                 height: 60
                 x: 80
                 z: 3
@@ -343,7 +362,7 @@ Item {
                 elide: Text.ElideRight
                 verticalAlignment: Text.AlignVCenter
             }
-            Label {
+            Text {
                 x: parent.width / 2 - 24
                 height: 60
                 z: 2
@@ -357,53 +376,52 @@ Item {
                 verticalAlignment: Text.AlignVCenter
             }
 
-            MouseArea {
-                id: dirArea
-                anchors.fill: parent
-                hoverEnabled: true
+            TapHandler {
+                gesturePolicy: TapHandler.WithinBounds
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
-                onClicked: (mouse) => {
-                    if (mouse.button === Qt.LeftButton) {
+                onTapped: (a,button) => {
+                    if (button === Qt.RightButton) {
+                        dirView.menu.index = listDir.index;
+                        dirView.menu.popup();
+                    } else {
                         if (listDir.isDir)
                             browser.enter(listDir.index);
                         else
                             root.playRow(listDir.index);
-                    } else {
-                        dirView.menu.index = listDir.index;
-                        dirView.menu.popup();
                     }
                 }
+            }
+            HoverHandler {
+                id: dirArea
+            }
 
-                Row {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 20
-                    spacing: 2
-                    z: 2
-                    y: 12
+            Row {
+                anchors.right: parent.right
+                anchors.rightMargin: 20
+                spacing: 2
+                z: 2
+                y: 12
+                height: 36
+                SButton {
+                    iconCharacter: "\uf095"
+                    width: 36
                     height: 36
-                    SButton {
-                        iconCharacter: "\uf095"
-                        width: 36
-                        height: 36
-                        radius: 18
-                        visible: !listDir.isDir
-                        buttonColor: "transparent"
-                        hoverColor: Qt.rgba(0.5,0.5,0.5,0.2)
-                        shadowEnabled: false
-                        tipText: "加入播放列表"
-                        onClicked: {
-                            const row = browser.at(listDir.index)
-                            if (!row.url) return
-                            WebDav.rememberSidecars(row.url, row.lyricsUrl, row.coverUrl)
-                            const added = Playback.enqueue(row.title, row.url, row.artist || "", Playback.kSourceWebDav)
-                            Options.warned(added ? "已加入播放列表" : "已在播放列表中", added ? 1 : 0)
-                        }
+                    radius: 18
+                    visible: !listDir.isDir
+                    buttonColor: "transparent"
+                    tipText: "加入播放列表"
+                    onClicked: {
+                        const row = browser.at(listDir.index)
+                        if (!row.url) return
+                        WebDav.rememberSidecars(row.url, row.lyricsUrl, row.coverUrl)
+                        const added = Playback.enqueue(row.title, row.url, row.artist || "", Playback.kSourceWebDav)
+                        Options.warned(added ? "已加入播放列表" : "已在播放列表中", added ? 1 : 0)
                     }
                 }
             }
         }
 
-        Label {
+        Text {
             anchors.centerIn: parent
             visible: !browser.busy && browser.count === 0
             text: browser.error !== "" ? browser.error : "该目录下没有音频"

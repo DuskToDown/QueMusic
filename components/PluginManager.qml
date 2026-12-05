@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 QueMusic Contributors
-
-// 插件管理页：歌词界面插件（单选）与功能插件（可多选）共用。
-// store 传插件单例：plugins / dir / selectedId / enabledIds / rescan() / install() / remove() / reveal()
+//
+// 插件管理页：按 pluginType 展示歌词界面插件（单选）或功能插件（多选）。
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Dialogs
@@ -11,12 +10,11 @@ import QueMusic 1.0
 Item {
     id: manager
 
-    property var store: null
-    property bool multi: false              // false=同时只用一个，true=可同时启用多个
-    property string pluginKind: "插件"      // 删除确认与安装标题的文案
-
-    readonly property var plugins: store ? store.plugins : []
-    readonly property bool compact: width < 648
+    property string pluginType: "function"
+    readonly property bool multi: pluginType !== "lyrics"
+    readonly property var plugins: pluginType === "lyrics" ? Plugins.lyrics : Plugins.functions
+    readonly property string pluginKind: pluginType === "lyrics" ? "歌词界面插件" : "功能插件"
+    readonly property bool compact: width < 748
 
     Row {
         id: toolbar
@@ -27,17 +25,17 @@ Item {
         QButton {
             height: 36
             text: manager.compact ? "" : "重新扫描"
-            iconCharacter: "\uf021"
+            iconCharacter: "\uf10c"
             buttonColor: Theme.secondaryColor
             borderColor: Theme.sideColor
             borderWidth: 1
-            onClicked: manager.store.rescan()
+            onClicked: Plugins.rescan()
         }
         QButton {
             height: 36
-            text: manager.compact ? "" : "安装插件"
-            iconCharacter: "\uf067"
-            onClicked: pluginFolderDialog.open()
+            text: manager.compact ? "" : "导入 ZIP"
+            iconCharacter: "\uf10d"
+            onClicked: pluginZipDialog.open()
         }
         QButton {
             height: 36
@@ -46,7 +44,7 @@ Item {
             buttonColor: Theme.secondaryColor
             borderColor: Theme.sideColor
             borderWidth: 1
-            onClicked: manager.store.reveal("")
+            onClicked: Plugins.reveal("")
         }
     }
 
@@ -58,24 +56,57 @@ Item {
         wrapMode: Text.Wrap
         color: Theme.textColor
         font.pixelSize: Style.textTip
-        text: "插件目录：" + (manager.store ? manager.store.dir : "")
-              + "（每个插件一个文件夹，文件夹名即插件 id，内含 info.json 与入口 QML）。"
+        text: "插件目录：" + Plugins.dir
+              + "（一个文件夹一个插件，info.json 的 type 决定类型）。"
               + (manager.multi
-                 ? "可同时启用多个，插件界面出现在标题栏、底栏等扩展点上；插件出错会自动停用。"
-                 : "安装后点「启用」生效，也可在播放页左上角第二个按钮切换。")
+                 ? "可同时启用多个，插件根声明 property QtObject api 即可拿到宿主引用。"
+                 : "同时只用一个，安装后点「启用」生效。")
     }
 
     ListView {
         id: listView
-        anchors.top: hintText.bottom
-        anchors.topMargin: 12
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: 24
+        x: 0
+        y: hintText.y + hintText.height + 8
+        width: parent.width + 18
+        height: parent.height - y
+        rightMargin: 18
+        bottomMargin: 24
         clip: true
         spacing: 8
         model: manager.plugins
+        property int scrollToY: listView.contentY
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            readonly property real wheelHeightCount: Theme.wheelStep
+            readonly property int scrollBottom: listView.contentHeight - listView.height + listView.bottomMargin + listView.originY
+            onWheel: (event) => {
+                listViewAnime.running = false;
+                listView.scrollToY = Math.max(listView.originY - listView.topMargin, Math.min( listView.scrollToY - (event.angleDelta.y * wheelHeightCount), scrollBottom));
+                viewBar.active = true;
+                event.accepted = true;
+                listViewAnime.running = true;
+            }
+        }
+
+        NumberAnimation {
+            id: listViewAnime
+            target: listView
+            property: "contentY"
+            duration: 240
+            to: listView.scrollToY
+            easing.type: Easing.OutCubic
+            onFinished: viewBar.active = false
+        }
+        QScrollBar.vertical: QScrollBar {
+            id: viewBar
+            parent: listView
+            anchors.top: listView.top
+            anchors.right: listView.right
+            anchors.bottom: listView.bottom
+            onPressedChanged: {
+                listView.scrollToY = listView.contentY
+            }
+        }
 
         delegate: Rectangle {
             id: row
@@ -86,17 +117,16 @@ Item {
             required property string description
             required property string author
             required property string version
-            width: listView.width
+            width: ListView.view.width - 18
             height: 92
             radius: Style.cubeRadius
             color: row.isOn ? Theme.containColor : Theme.primaryColor
             border.width: 1
             border.color: row.isOn ? Theme.themeColor : Theme.sideColor
 
-            readonly property bool isOn: manager.store === null ? false
-                                        : manager.multi
-                                          ? manager.store.enabledIds.indexOf(row.id) >= 0
-                                          : manager.store.selectedId === row.id
+            readonly property bool isOn: manager.multi
+                                         ? Plugins.enabled.indexOf(row.id) >= 0
+                                         : Plugins.lyricsId === row.id
 
             QPicture {
                 x: 12
@@ -104,8 +134,7 @@ Item {
                 width: 68
                 height: 68
                 radius: 10
-                image: row.preview ? row.preview
-                                          : "qrc:/QueMusic/resources/app/musicpic.png"
+                image: row.preview ? row.preview : ""
             }
 
             Text {
@@ -153,14 +182,14 @@ Item {
                     text: row.isOn ? "使用中" : "启用"
                     enabled: !row.isOn
                     iconCharacter: "\uf0e7"
-                    onClicked: manager.store.selectedId = row.id
+                    onClicked: Plugins.selectLyrics(row.id)
                 }
                 QSwitch {
                     visible: manager.multi
                     width: 96
                     height: 32
                     switchTrue: row.isOn
-                    onToggled: manager.store.setEnabled(row.id, !row.isOn)
+                    onToggled: Plugins.setEnabled(row.id, !row.isOn)
                 }
                 SButton {
                     iconCharacter: "\uf0f5"
@@ -168,9 +197,8 @@ Item {
                     height: 34
                     radius: 10
                     buttonColor: "transparent"
-                    shadowEnabled: false
                     tipText: "打开插件目录"
-                    onClicked: manager.store.reveal(row.id)
+                    onClicked: Plugins.reveal(row.id)
                 }
                 SButton {
                     visible: !row.builtin
@@ -180,13 +208,12 @@ Item {
                     radius: 10
                     buttonColor: "transparent"
                     hoverColor: Qt.rgba(1.0, 0.5, 0.5, 0.8)
-                    shadowEnabled: false
                     tipText: "删除插件"
                     onClicked: {
                         const pluginId = row.id;
                         Options.dialog.openSimpleDialog("删除插件",
                             "将删除" + manager.pluginKind + "「" + row.name + "」，是否继续？", function() {
-                            const err = manager.store.remove(pluginId);
+                            const err = Plugins.remove(pluginId);
                             if (err) Options.warned(err, 0);
                             else Options.warned("已删除插件", 1);
                         });
@@ -196,11 +223,12 @@ Item {
         }
     }
 
-    FolderDialog {
-        id: pluginFolderDialog
-        title: "选择" + manager.pluginKind + "文件夹"
+    FileDialog {
+        id: pluginZipDialog
+        title: "选择" + manager.pluginKind + " ZIP 包"
+        nameFilters: ["插件包 (*.zip)", "所有文件 (*)"]
         onAccepted: {
-            const err = manager.store.install(selectedFolder);
+            const err = Plugins.installZip(selectedFile);
             if (err) Options.warned(err, 0);
             else Options.warned(manager.multi ? "插件已安装并启用" : "插件已安装，点「启用」即可使用", 1);
         }

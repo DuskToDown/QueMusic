@@ -3,7 +3,7 @@
 //
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 import QtQuick.Layouts
 import QueMusic 1.0
 
@@ -164,9 +164,7 @@ Window {
         }
 
         function copyLogs() {
-            clipboard.text = LogManager.logPreview
-            clipboard.selectAll()
-            clipboard.copy()
+            App.copyText(LogManager.logPreview);
         }
 
         ColumnLayout {
@@ -222,7 +220,7 @@ Window {
                     model: LogManager.logPreview ? LogManager.logPreview.split("\n") : []
                     spacing: 2
                     onContentHeightChanged: positionViewAtEnd()
-                    ScrollBar.vertical: ScrollBar { }
+                    QScrollBar.vertical: QScrollBar { }
 
                     delegate: Text {
                         required property string modelData
@@ -287,9 +285,7 @@ Window {
         }
 
         function copyOutput() {
-            clipboard.text = commandPage.output
-            clipboard.selectAll()
-            clipboard.copy()
+            App.copyText(commandPage.output);
         }
 
         ColumnLayout {
@@ -395,7 +391,7 @@ Window {
                         anchors.bottomMargin: 8
                         clip: true
 
-                        TextArea {
+                        QTextArea {
                             id: editor
                             font.family: commandPage.monoFont
                             font.pixelSize: 13
@@ -461,7 +457,7 @@ Window {
                         clip: true
                         contentWidth: width
                         contentHeight: outputText.implicitHeight + 8
-                        ScrollBar.vertical: ScrollBar { }
+                        QScrollBar.vertical: QScrollBar { }
 
                         Text {
                             id: outputText
@@ -577,7 +573,7 @@ Window {
             { label: "缓冲", value: infoPage.value(Playback.player.bufferMs, " ms") },
             { label: "音量", value: Math.round(Playback.volume * 100) + "%" },
             { label: "倍速", value: Playback.player.playbackRate.toFixed(2) + "×" },
-            { label: "版本", value: "v" + Options.version },
+            { label: "版本", value: "v" + Application.version + " (" + Options.versionCode + ")" },
             { label: "日志文件", value: LogManager.currentLogFile || "—", mono: true }
         ]
 
@@ -585,9 +581,7 @@ Window {
             let text = infoPage.title() + " - " + infoPage.artist() + "\n"
             for (let i = 0; i < infoPage.rows.length; ++i)
                 text += infoPage.rows[i].label + ": " + infoPage.rows[i].value + "\n"
-            clipboard.text = text
-            clipboard.selectAll()
-            clipboard.copy()
+            App.copyText(text);
         }
 
         ColumnLayout {
@@ -627,7 +621,7 @@ Window {
                     Image {
                         Layout.preferredWidth: 64
                         Layout.preferredHeight: 64
-                        source: Playback.player.urlStr || "qrc:/QueMusic/resources/app/musicpic.png"
+                        source: Playback.player.urlStr
                         sourceSize.width: 64
                         sourceSize.height: 64
                         fillMode: Image.PreserveAspectCrop
@@ -712,7 +706,5 @@ Window {
                 }
             }
         }
-
-        TextEdit { id: clipboard; visible: false }
     }
 }

@@ -2,22 +2,23 @@
 // Copyright (c) 2025-2026 QueMusic Contributors
 //
 import QtQuick
-import QueMusic 1.0
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 import QtQuick.Effects
+import QueMusic 1.0
+
     // 毛玻璃对话框主体
 Popup {
     id: dialog
+    parent: Overlay.overlay
     property alias title: title.text
     property int type: 0  // 0.warn 1.success 2.error
-    parent: Overlay.overlay
     x: parent.width / 2 - width / 2
     horizontalPadding: 12
     verticalPadding: 8
     z: 3
     height: 36
     width: contentRow.implicitWidth + 24
-    Behavior on width { enabled: dialog.visible; NumberAnimation { duration: 160; easing.type: Easing.OutExpo } }
+    Behavior on width { enabled: dialog.opacity > 0.5; NumberAnimation { duration: 160; easing.type: Easing.OutExpo } }
     function tiped(title: string, type: int): void {
         delay.running = false;
         dialog.title = title;

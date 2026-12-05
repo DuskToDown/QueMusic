@@ -9,6 +9,11 @@
 #include <cmath>
 #include <cstring>
 
+namespace {
+// 预留余量，保证回调内不分配
+constexpr int kMaxPushFrames = 24576;
+} // namespace
+
 void TimeStretch::prepare(int channels, int sampleRate)
 {
     m_channels = qBound(1, channels, 2);
@@ -27,6 +32,7 @@ void TimeStretch::prepare(int channels, int sampleRate)
     m_inBuf.clear();
     m_outBuf.clear();
     setSpeed(m_speed);
+    ensureCapacity();
 }
 
 void TimeStretch::reset()
@@ -42,11 +48,35 @@ void TimeStretch::setSpeed(double speed)
 {
     m_speed = qBound(0.25, speed, 4.0);
     m_hopIn = qMax(16, int(std::lround(m_hopOut * m_speed)));
+    ensureCapacity();
+}
+
+// 按整个可选速度区间的最坏情况预留，setSpeed() 才能在音频回调里零分配
+void TimeStretch::ensureCapacity()
+{
+    if (m_channels <= 0)
+        return;
+    const int worst = qMax(guardFramesFor(0.25), guardFramesFor(4.0));
+    const size_t inNeed = (size_t(worst) * 4 + size_t(kMaxPushFrames)) * size_t(m_channels);
+    const size_t outNeed = size_t(worst) * 6 * size_t(m_channels);
+    const size_t prevNeed = size_t(m_corr) * size_t(m_channels);
+    if (m_inBuf.capacity() < inNeed)
+        m_inBuf.reserve(inNeed);
+    if (m_outBuf.capacity() < outNeed)
+        m_outBuf.reserve(outNeed);
+    if (m_prev.capacity() < prevNeed)
+        m_prev.reserve(prevNeed);
 }
 
 int TimeStretch::guardFrames() const
 {
     return m_hopIn + std::abs(m_hopOut - m_hopIn) + m_search + m_window;
+}
+
+int TimeStretch::guardFramesFor(double speed) const
+{
+    const int hopIn = qMax(16, int(std::lround(m_hopOut * qBound(0.25, speed, 4.0))));
+    return hopIn + std::abs(m_hopOut - hopIn) + m_search + m_window;
 }
 
 void TimeStretch::push(const float *in, int frames)
@@ -157,7 +187,11 @@ void TimeStretch::grind()
         std::memset(m_lap.data() + size_t(remain) * ch, 0,
                     size_t(m_hopOut) * ch * sizeof(float));
 
-        m_prev.assign(seg + size_t(m_hopOut) * ch, seg + size_t(m_hopOut + m_corr) * ch);
+        const size_t corrSamples = size_t(m_corr) * ch;
+        if (m_prev.size() != corrSamples)
+            m_prev.resize(corrSamples);
+        std::memcpy(m_prev.data(), seg + size_t(m_hopOut) * ch,
+                    corrSamples * sizeof(float));
 
         pos += m_hopIn;
     }

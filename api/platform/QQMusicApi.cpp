@@ -71,13 +71,6 @@ QString coverUrl(const QString &albumMid, int size)
     return QString("https://y.gtimg.cn/music/photo_new/T002R%1x%1M000%2.jpg").arg(size).arg(albumMid);
 }
 
-QString httpsUrl(QString url)
-{
-    if (url.startsWith(QLatin1String("//"))) return "https:" + url;
-    if (url.startsWith(QLatin1String("http://"))) url.replace(0, 7, "https://");
-    return url;
-}
-
 QString stripHtml(QString text)
 {
     static const QRegularExpression tag("<[^>]*>");
@@ -157,6 +150,16 @@ int singerArea(int area)
     }
 }
 
+QString randomGuidHex()
+{
+    static const char *hex = "0123456789abcdef";
+    QString guid;
+    guid.reserve(32);
+    for (int i = 0; i < 32; ++i)
+        guid.append(QLatin1Char(hex[QRandomGenerator::global()->bounded(16)]));
+    return guid;
+}
+
 } // namespace
 
 QQMusicApi::QQMusicApi(QObject *parent)
@@ -164,20 +167,114 @@ QQMusicApi::QQMusicApi(QObject *parent)
 {
 }
 
+
+void QQMusicApi::postCgi(const QString &module, const QString &method, const QJsonObject &param,
+                         std::function<void(const QJsonObject &)> done)
+{
+    const QJsonObject body{
+        {"comm", QJsonObject{{"ct", 24}, {"cv", 0}, {"uin", m_uin}}},
+        {"req", QJsonObject{{"module", module}, {"method", method}, {"param", param}}}};
+    postJson(QUrl("https://u.y.qq.com/cgi-bin/musicu.fcg"), body,
+             [done = std::move(done)](const QJsonObject &json) {
+                 done(json.value("req").toObject().value("data").toObject());
+             });
+}
+
+void QQMusicApi::onUserFavoriteSongs(int page, int pageSize)
+{
+    if (m_uin.isEmpty() || m_euin.isEmpty()) {
+        emitList(ApiAction::UserFavoriteSongs, {});
+        return;
+    }
+    const int size = qBound(1, pageSize, 50);
+    const QJsonObject param{{"disstid", 0}, {"dirid", 201}, {"tag", true},
+                            {"song_begin", (qMax(1, page) - 1) * size}, {"song_num", size},
+                            {"userinfo", true}, {"orderlist", true},
+                            {"enc_host_uin", m_euin}};
+    postCgi(QStringLiteral("music.srfDissInfo.DissInfo"), QStringLiteral("CgiGetDiss"), param,
+            [this](const QJsonObject &data) {
+                QVariantList info;
+                for (const QJsonValue &value : data.value("songlist").toArray()) {
+                    const QVariantMap item = parseSong(value.toObject());
+                    if (!item.isEmpty())
+                        info << item;
+                }
+                emitList(ApiAction::UserFavoriteSongs, info);
+            });
+}
+
+void QQMusicApi::onFollowedArtists(int page, int pageSize)
+{
+    if (m_euin.isEmpty()) {
+        emitList(ApiAction::FollowedArtists, {});
+        return;
+    }
+    const int size = qBound(1, pageSize, 50);
+    const QJsonObject param{{"HostUin", m_euin},
+                            {"From", (qMax(1, page) - 1) * size},
+                            {"Size", size}};
+    postCgi(QStringLiteral("music.concern.RelationList"),
+            QStringLiteral("GetFollowSingerList"), param,
+            [this](const QJsonObject &data) {
+                QVariantList info;
+                for (const QJsonValue &value : data.value("users").toArray()) {
+                    const QJsonObject user = value.toObject();
+                    const QString name = pickString(user, {"nick", "name", "singerName", "title"});
+                    if (name.isEmpty())
+                        continue;
+                    info << ApiCommon::song(
+                        name, QString(),
+                        pickString(user, {"avatar", "avatarUrl", "pic"}),
+                        pickString(user, {"encryptUin", "uin", "singerMid", "id"}));
+                }
+                emitList(ApiAction::FollowedArtists, info);
+            });
+}
+
 void QQMusicApi::applyCredentials(const SourceCredentials &credentials)
 {
     m_quality = qBound(0, credentials.quality, 3);
+    if (m_cookie == credentials.cookie)
+        return;
+    m_cookie = credentials.cookie;
+    m_uin = uinOf(m_cookie);
+    const QString euin = euinOf(m_cookie);
+    if (!euin.isEmpty())
+        m_euin = euin;
+}
+
+QString QQMusicApi::euinOf(const QString &cookie)
+{
+    static const QRegularExpression re(QStringLiteral("(?:^|;\\s*)euin=([^;]+)"));
+    const QRegularExpressionMatch match = re.match(cookie);
+    return match.hasMatch() ? match.captured(1).trimmed() : QString();
+}
+
+QString QQMusicApi::uinOf(const QString &cookie)
+{
+    static const QRegularExpression re(QStringLiteral("(?:^|;\\s*)(?:uin|wxuin|p_uin)=([^;]+)"));
+    const QRegularExpressionMatch match = re.match(cookie);
+    if (!match.hasMatch())
+        return {};
+    QString value = match.captured(1).trimmed();
+    while (!value.isEmpty() && QStringLiteral("oOpP").contains(value.at(0)))
+        value.remove(0, 1);
+    while (value.size() > 1 && value.startsWith(QLatin1Char('0')))
+        value.remove(0, 1);
+    bool ok = false;
+    const qlonglong id = value.toLongLong(&ok);
+    return ok && id > 0 ? QString::number(id) : QString();
 }
 
 void QQMusicApi::getJson(const QUrl &url, const JsonCallback &callback)
 {
-    ApiHttp::getJson(m_nam, this, url, kUa, kReferer, {}, callback);
+    ApiHttp::getJson(m_nam, this, url, kUa, kReferer, m_cookie.toUtf8(), callback);
 }
 
 void QQMusicApi::postJson(const QUrl &url, const QJsonObject &body, const JsonCallback &callback)
 {
     ApiHttp::postJson(m_nam, this, url, QJsonDocument(body).toJson(QJsonDocument::Compact),
-                      kUa, kReferer, {}, callback);
+                      kUa, kReferer, m_cookie.toUtf8(), callback);
 }
 
 void QQMusicApi::emitList(const QString &action, const QVariantList &info, const QJsonObject &json)
@@ -254,7 +351,7 @@ QVariantMap QQMusicApi::parseSong(const QJsonObject &song, const QString &fallba
     const SongDetail detail = detailFromJson(song);
     const QString artist = detail.artist.isEmpty() ? fallbackArtist : detail.artist;
     QString cover = coverUrl(detail.albumMid, 300);
-    if (cover.isEmpty()) cover = httpsUrl(pickString(song, {"pic", "cover"}));
+    if (cover.isEmpty()) cover = ApiCommon::httpsUrl(pickString(song, {"pic", "cover"}));
 
     QString album = pickString(song.value("album").toObject(), {"name", "title"});
     if (album.isEmpty()) album = pickString(song, {"albumname", "albumName"});
@@ -272,7 +369,7 @@ QVariantMap QQMusicApi::parsePlaylist(const QJsonObject &playlist) const
 
     QString author = pickString(playlist, {"nickname"});
     if (author.isEmpty()) author = pickString(playlist.value("creator").toObject(), {"name"});
-    const QString cover = httpsUrl(pickString(playlist, {"logo", "imgurl", "img"}));
+    const QString cover = ApiCommon::httpsUrl(pickString(playlist, {"logo", "imgurl", "img"}));
     QVariantMap item = ApiCommon::song(stripHtml(title), stripHtml(author), cover, id, 0,
                                        stripHtml(pickString(playlist, {"description"})), QString(), QString(), 0, playCountOf(playlist));
     item.insert("id", id);
@@ -288,7 +385,7 @@ QVariantMap QQMusicApi::parseAlbum(const QJsonObject &album) const
 
     QString singer = pickString(album, {"singer"});
     if (singer.isEmpty()) singer = singerNames(album.value("singer_list"));
-    const QString cover = httpsUrl(pickString(album, {"pic", "cover"}));
+    const QString cover = ApiCommon::httpsUrl(pickString(album, {"pic", "cover"}));
     QVariantMap item = ApiCommon::song(stripHtml(title), stripHtml(singer), cover, id, 0,
                                        stripHtml(pickString(album, {"description"})), QString(), QString(), 0, playCountOf(album));
     item.insert("id", id);
@@ -334,6 +431,143 @@ void QQMusicApi::requestSearch(const QString &keyword, int type, int page, int p
             }
         }
         emitList(action, info, json);
+    });
+}
+
+void QQMusicApi::onSearchMvs(const QString &keyword, int page, int pageSize,
+                            const QString &action)
+{
+    requestMvSearch(keyword, page, pageSize, action);
+}
+
+void QQMusicApi::requestMvSearch(const QString &keyword, int page, int pageSize,
+                                 const QString &action)
+{
+    if (keyword.trimmed().isEmpty()) {
+        emit resultReady(action, ApiCommon::listResult({}), Source);
+        return;
+    }
+
+    // 4 = MV
+    const QJsonObject comm{{"ct", "11"}, {"cv", "1003006"}, {"v", "1003006"},
+                           {"uin", "0"}, {"format", "json"}, {"platform", "android"}};
+    const QJsonObject param{{"searchid", makeSearchId()},
+                            {"query", keyword},
+                            {"search_type", 4},
+                            {"num_per_page", qBound(1, pageSize, 50)},
+                            {"page_num", qMax(1, page)},
+                            {"highlight", true},
+                            {"grp", true}};
+    const QJsonObject body{
+        {"comm", comm},
+        {"req", QJsonObject{{"module", "music.search.SearchCgiService"},
+                            {"method", "DoSearchForQQMusicMobile"},
+                            {"param", param}}}};
+
+    postJson(QUrl(kApi), body, [this, action](const QJsonObject &json) {
+        QVariantList info;
+        const QJsonObject req = json.value(QStringLiteral("req")).toObject();
+        if (!json.contains("error") && json.value("code").toInt() == 0
+            && req.value("code").toInt() == 0) {
+            const QJsonObject data = req.value("data").toObject()
+                                         .value("body").toObject();
+            for (const QJsonValue &entry : data.value("item_mv").toArray()) {
+                const QJsonObject mv = entry.toObject();
+                QString vid = mv.value("vid").toString();
+                if (vid.isEmpty())
+                    vid = mv.value("id").toVariant().toString();
+                if (vid.isEmpty())
+                    continue;
+                QString title = mv.value("name").toString();
+                if (title.isEmpty())
+                    title = mv.value("title").toString();
+                QString artist = mv.value("singername").toString();
+                if (artist.isEmpty())
+                    artist = singerNames(mv.value("singer"));
+                if (artist.isEmpty())
+                    artist = singerNames(mv.value("singers"));
+                QString cover = mv.value("pic").toString();
+                if (cover.isEmpty())
+                    cover = mv.value("cover_pic").toString();
+                QVariantMap item = ApiCommon::song(
+                    stripHtml(title), stripHtml(artist), ApiCommon::httpsUrl(cover), vid,
+                    mv.value("duration").toInt(), QString(), QString(), QString(),
+                    ApiCommon::kPaytypeFree,
+                    mv.value("play_count").toVariant().toLongLong());
+                info << item;
+            }
+        }
+        emitList(action, info, json);
+    });
+}
+
+void QQMusicApi::onMvInfo(const QString &vid)
+{
+    if (vid.isEmpty()) {
+        emit resultReady(ApiAction::MvInfo,
+                         QVariantMap{{"hash", vid}, {"error", -1}, {"message", "empty mv vid"}},
+                         Source);
+        return;
+    }
+
+    const QString uin = m_uin.isEmpty() ? QStringLiteral("0") : m_uin;
+    const QJsonObject param{
+        {"vids", QJsonArray{vid}},
+        {"request_type", 10003},
+        {"guid", randomGuidHex()},
+        {"videoformat", 1},
+        {"format", 265},
+        {"dolby", 1},
+        {"use_new_domain", 1},
+        {"use_ipv6", 1}};
+    const QJsonObject body{
+        {"comm", QJsonObject{{"ct", 24}, {"cv", 0}, {"uin", uin}}},
+        {"req", QJsonObject{{"module", "music.stream.MvUrlProxy"},
+                            {"method", "GetMvUrls"},
+                            {"param", param}}}};
+
+    postJson(QUrl(kApi), body, [this, vid](const QJsonObject &json) {
+        const auto firstUrl = [](const QJsonArray &list) {
+            for (const QJsonValue &value : list) {
+                const QString text = value.toString();
+                if (!text.isEmpty())
+                    return text;
+            }
+            return QString();
+        };
+
+        QVariantMap result{{"hash", vid}};
+        const QJsonObject data = json.value("req").toObject()
+                                     .value("data").toObject();
+        QJsonObject entry = data.value(vid).toObject();
+        if (entry.isEmpty() && !data.isEmpty())
+            entry = data.begin().value().toObject();
+
+        QString url;
+        for (const QJsonValue &value : entry.value("mp4").toArray()) {
+            const QJsonObject item = value.toObject();
+            url = firstUrl(item.value("freeflow_url").toArray());
+            if (url.isEmpty())
+                url = firstUrl(item.value("url").toArray());
+            if (url.isEmpty())
+                url = firstUrl(item.value("comm_url").toArray());
+            if (!url.isEmpty())
+                break;
+        }
+        if (url.isEmpty()) {
+            const QJsonArray hls = entry.value("hls").toArray();
+            if (!hls.isEmpty())
+                url = hls.first().toObject().value("m3u8").toString();
+        }
+
+        if (url.isEmpty()) {
+            result.insert(QStringLiteral("error"),
+                          json.contains("error") ? json.value("error") : QJsonValue(0));
+            result.insert(QStringLiteral("message"), QStringLiteral("QQ音乐没有返回 MV 地址"));
+        } else {
+            result.insert(QStringLiteral("url"), ApiCommon::httpsUrl(url));
+        }
+        emit resultReady(ApiAction::MvInfo, result, Source);
     });
 }
 
@@ -402,12 +636,20 @@ void QQMusicApi::onHotPlaylists(int page, int pageSize)
     requestPlaylists("10000000", page, pageSize, ApiAction::HotPlaylists);
 }
 
+void QQMusicApi::onRecommendPlaylists(int page, int pageSize)
+{
+    if (page <= 1)
+        m_recommendOffset = QRandomGenerator::global()->bounded(0, 20) * qMax(pageSize, 1);
+    requestPlaylists("10000000", page, pageSize, ApiAction::RecommendPlaylists,
+                     m_recommendOffset);
+}
+
 void QQMusicApi::requestPlaylists(const QString &categoryId, int page, int pageSize,
-                                  const QString &action)
+                                  const QString &action, int startOffset)
 {
     const QString id = categoryId.isEmpty() ? "10000000" : categoryId;
     const int size = qBound(1, pageSize, 50);
-    const int start = (qMax(1, page) - 1) * size;
+    const int start = startOffset + (qMax(1, page) - 1) * size;
 
     QUrl url("https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg");
     QUrlQuery query;
@@ -538,7 +780,7 @@ void QQMusicApi::onAllToplist()
                 const QString title = stripHtml(pickString(top, {"title"}));
                 if (id <= 0 || title.isEmpty()) continue;
                 const QString cover = pickString(top, {"headPicUrl", "frontPicUrl", "mbFrontPicUrl", "mbHeadPicUrl"});
-                info << ApiCommon::song(title, groupName, httpsUrl(cover), QString::number(id), 0,
+                info << ApiCommon::song(title, groupName, ApiCommon::httpsUrl(cover), QString::number(id), 0,
                                         stripHtml(pickString(top, {"intro"})), QString(), QString(), 0, playCountOf(top));
             }
         }
@@ -574,7 +816,7 @@ void QQMusicApi::requestSingerList(int area, int page, int pageSize, const QStri
             const QString mid = pickString(singer, {"singer_mid", "mid"});
             const QString name = stripHtml(pickString(singer, {"singer_name", "name"}));
             if (mid.isEmpty() || name.isEmpty()) continue;
-            QString pic = httpsUrl(pickString(singer, {"singer_pic", "pic"}));
+            QString pic = ApiCommon::httpsUrl(pickString(singer, {"singer_pic", "pic"}));
             if (pic.endsWith(QLatin1String(".webp"))) pic.replace(pic.size() - 5, 5, ".jpg");
             info << ApiCommon::song(name, QString(), pic, mid);
             if (info.size() >= size) break;
@@ -659,11 +901,12 @@ void QQMusicApi::requestPlayUrl(const QString &mid, int type, const SongDetail &
         songtypes.append(0);
     }
 
+    const QString uin = m_uin.isEmpty() ? QStringLiteral("0") : m_uin;
     const QJsonObject body{{"req_1", QJsonObject{{"module", "vkey.GetVkeyServer"}, {"method", "CgiGetVkey"},
                                                   {"param", QJsonObject{{"filename", filenames}, {"guid", "10000"}, {"songmid", songmids},
-                                                                        {"songtype", songtypes}, {"uin", "0"}, {"loginflag", 1}, {"platform", "20"}}}}},
-                           {"loginUin", "0"},
-                           {"comm", QJsonObject{{"uin", "0"}, {"format", "json"}, {"ct", 24}, {"cv", 0}}}};
+                                                                        {"songtype", songtypes}, {"uin", uin}, {"loginflag", 1}, {"platform", "20"}}}}},
+                           {"loginUin", uin},
+                           {"comm", QJsonObject{{"uin", uin}, {"format", "json"}, {"ct", 24}, {"cv", 0}}}};
 
     auto fallback = [this, mid, type, detail](const QString &reason, const QJsonValue &error = {}) {
         QVariantMap data{{"url", QString()}, {"backup_url", QString()}, {"songName", detail.name.isEmpty() ? mid : detail.name},
@@ -696,7 +939,7 @@ void QQMusicApi::requestPlayUrl(const QString &mid, int type, const SongDetail &
 
             QString ext = info.value("filename").toString().section(QLatin1Char('.'), -1);
             if (ext.isEmpty() && i < candidates.size()) ext = QString::fromLatin1(candidates.at(i).ext);
-            const QString url = httpsUrl(purl.startsWith(QLatin1String("http")) ? purl : sip + purl);
+            const QString url = ApiCommon::httpsUrl(purl.startsWith(QLatin1String("http")) ? purl : sip + purl);
 
             QVariantMap result{{"url", url}, {"backup_url", url}, {"songName", detail.name.isEmpty() ? mid : detail.name},
                                {"author_name", detail.artist}, {"singer_img", coverUrl(detail.albumMid, 300)},
@@ -730,6 +973,33 @@ void QQMusicApi::onMusicInfo(const QString &hash, int type)
     });
 }
 
+void QQMusicApi::onUserPlaylists(int page, int pageSize)
+{
+    if (m_uin.isEmpty()) {
+        emit resultReady(ApiAction::UserPlaylists, ApiCommon::listResult({}), Source);
+        return;
+    }
+    const QJsonObject body{
+        {"comm", QJsonObject{{"ct", 24}, {"cv", 0}, {"uin", m_uin}}},
+        {"req", QJsonObject{{"module", "music.musicasset.PlaylistBaseRead"},
+                            {"method", "GetPlaylistByUin"},
+                            {"param", QJsonObject{{"uin", m_uin}}}}}};
+    postJson(QUrl(kApi), body, [this, page, pageSize](const QJsonObject &json) {
+        const QJsonArray list = json.value("req").toObject().value("data").toObject()
+                                    .value("v_playlist").toArray();
+        const int start = (qMax(1, page) - 1) * pageSize;
+        QVariantList info;
+        for (int i = start; i < list.size() && i < start + pageSize; ++i) {
+            const QJsonObject item = list.at(i).toObject();
+            info << ApiCommon::song(item.value("dirName").toString(), QString(),
+                                    ApiCommon::httpsUrl(item.value("picUrl").toString()),
+                                    QString::number(item.value("tid").toVariant().toLongLong()),
+                                    item.value("songNum").toInt());
+        }
+        emit resultReady(ApiAction::UserPlaylists, ApiCommon::listResult(info), Source);
+    });
+}
+
 void QQMusicApi::onLyricInfo(const QString &hash, int duration)
 {
     Q_UNUSED(duration)
@@ -755,7 +1025,7 @@ void QQMusicApi::onLyricInfo(const QString &hash, int duration)
             return text;
         };
 
-        const QVariantList lyrics = parseLrc(plain(json.value("lyric").toString()));
+        const QVariantList lyrics = ApiCommon::parseLrc(plain(json.value("lyric").toString()));
         const QVariantList translate = alignedTranslations(lyrics, plain(json.value("trans").toString()));
         QVariantMap data{{"info", lyrics}, {"translate", translate}, {"hash", mid}};
         if (json.contains("error")) data.insert("error", json.value("error"));
@@ -793,7 +1063,7 @@ void QQMusicApi::onComments(const QString &hash, int page, int pageSize)
             for (const QJsonValue &entry : comment.value("commentlist").toArray()) {
                 const QJsonObject item = entry.toObject();
                 info << ApiCommon::comment(pickString(item, {"nick", "username"}),
-                                           httpsUrl(pickString(item, {"avatarurl", "avatar"})),
+                                           ApiCommon::httpsUrl(pickString(item, {"avatarurl", "avatar"})),
                                            pickString(item, {"rootcommentcontent", "content", "middlecommentcontent"}),
                                            pickInt(item, {"time", "commenttime"}),
                                            pickInt(item, {"praisenum", "liked"}),
@@ -807,60 +1077,13 @@ void QQMusicApi::onComments(const QString &hash, int page, int pageSize)
     });
 }
 
-QVariantList QQMusicApi::parseLrc(const QString &text)
-{
-    static const QRegularExpression timestamp(
-        "\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]");
-
-    QVariantList result;
-    const QStringList lines = text.split(QLatin1Char('\n'));
-    for (const QString &raw : lines) {
-        const QString line = raw.trimmed();
-        if (line.isEmpty())
-            continue;
-
-        QList<qlonglong> times;
-        int end = 0;
-        QRegularExpressionMatchIterator it = timestamp.globalMatch(line);
-        while (it.hasNext()) {
-            const QRegularExpressionMatch match = it.next();
-            int ms = 0;
-            const QString fraction = match.captured(3);
-            if (fraction.size() == 1)
-                ms = fraction.toInt() * 100;
-            else if (fraction.size() == 2)
-                ms = fraction.toInt() * 10;
-            else if (!fraction.isEmpty())
-                ms = fraction.left(3).toInt();
-            times << (match.captured(1).toLongLong() * 60
-                      + match.captured(2).toLongLong()) * 1000 + ms;
-            end = match.capturedEnd();
-        }
-        if (times.isEmpty())
-            continue;
-
-        const QString lyric = line.mid(end).trimmed();
-        if (lyric.isEmpty())
-            continue;
-        for (qlonglong time : std::as_const(times)) {
-            result << QVariantMap{{"time", time},
-                                  {"text", lyric}};
-        }
-    }
-
-    std::sort(result.begin(), result.end(), [](const QVariant &a, const QVariant &b) {
-        return a.toMap().value("time").toLongLong()
-               < b.toMap().value("time").toLongLong();
-    });
-    return result;
-}
 
 QVariantList QQMusicApi::alignedTranslations(const QVariantList &lyrics, const QString &text)
 {
     if (text.trimmed().isEmpty() || lyrics.isEmpty())
         return {};
 
-    const QVariantList translations = parseLrc(text);
+    const QVariantList translations = ApiCommon::parseLrc(text);
     if (translations.isEmpty())
         return {};
 

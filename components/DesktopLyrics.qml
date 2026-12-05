@@ -15,8 +15,7 @@ Window {
     color: "transparent"
     title: "QueMusic 桌面歌词"
     transientParent: null
-    flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
-    property bool active: true   // 外部控制显示/隐藏
+    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
     property int lyricSize: height / 4 - 18
 
 
@@ -24,10 +23,13 @@ Window {
     property var lyricsData: MusicApi.lyricsData || []
     property int currentIndex: 0
     property int nextIndex: 1
-    onLyricsDataChanged: desktopLyricsWindow.updateCurrentIndex()
+    onLyricsDataChanged: {
+        if (visible)
+            updateCurrentIndex();
+    }
     onClosing: {
-        Options.desktop.desktopPlayerMode = 0;
-        Options.desktopLyricsLoader.active = false;
+        Desktop.playerMode = 0;
+        Desktop.lyrics.active = false;
     }
 
     // 播放时下标只会前进，从上次位置增量推进，避免每 tick 全表扫描
@@ -207,38 +209,35 @@ Window {
                 anchors.horizontalCenter: parent.horizontalCenter
                 spacing: 6
 
-                SButton {
+                SOriginButton {
                     width: 36; height: 36; radius: Style.labelRadius
                     iconCharacter: "\uf0dc"
                     iconSize: 15
                     buttonColor: "transparent"
                     hoverColor: "#66fafafa"
                     iconColor: "#fffdfdfd"
-                    shadowEnabled: false
                     onClicked: Playback.previous()
                     tipText: "上一首"
                 }
 
-                SButton {
+                SOriginButton {
                     width: 36; height: 36; radius: Style.labelRadius
                     iconCharacter: Playback.inplay ? "\uf02f" : "\uf00e"
                     iconSize: 16
                     buttonColor: "transparent"
                     hoverColor: "#66fafafa"
                     iconColor: "#fffdfdfd"
-                    shadowEnabled: false
                     onClicked: Playback.togglePlay()
                     tipText: Playback.inplay ? "暂停" : "播放"
                 }
 
-                SButton {
+                SOriginButton {
                     width: 36; height: 36; radius: Style.labelRadius
                     iconCharacter: "\uf0d9"
                     iconSize: 15
                     buttonColor: "transparent"
                     hoverColor: "#66fafafa"
                     iconColor: "#fffdfdfd"
-                    shadowEnabled: false
                     onClicked: Playback.next(false)
                     tipText: "下一首"
                 }
@@ -252,7 +251,7 @@ Window {
                 verticalAlignment: Text.AlignVCenter
                 color: "#fffdfdfd"
             }
-            SButton {
+            SOriginButton {
                 id: closeButton
                 x: desktopLyricsWindow.width - 54
                 y: 12
@@ -262,21 +261,14 @@ Window {
                 buttonColor: "transparent"
                 hoverColor: "#66fafafa"
                 iconColor: "#fffdfdfd"
-                shadowEnabled: false
-                onClicked: {
-                    Options.desktop.desktopPlayerMode = 0;
-                    Options.desktopLyricsLoader.active = false;
-                }
+                onClicked: desktopLyricsWindow.close()
                 tipText: "关闭"
             }
         }
     }
 
-    // 窗口可见性跟随 active
-    onActiveChanged: visible = active;
-
-    Component.onCompleted: {
-        updateCurrentIndex();
-        active = true;
+    onVisibleChanged: {
+        if (visible)
+            updateCurrentIndex();
     }
 }

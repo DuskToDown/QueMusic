@@ -3,6 +3,8 @@
 
 #include "MusicSource.h"
 
+#include "ApiCommon.h"
+
 MusicSource::MusicSource(int sourceId, QObject *parent)
     : QObject(parent), m_sourceId(sourceId)
 {
@@ -19,6 +21,10 @@ void MusicSource::request(int sourceId, const QString &action, const QVariantMap
         onSearchSongs(argStr(ApiArg::Keyword), argInt(ApiArg::Type), argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
     else if (action == ApiAction::SearchLyrics)
         onSearchLyrics(argStr(ApiArg::Keyword), argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 10));
+    else if (action == ApiAction::SearchMvs || action == ApiAction::SearchMvsCandidates)
+        onSearchMvs(argStr(ApiArg::Keyword), argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20), action);
+    else if (action == ApiAction::MvInfo)
+        onMvInfo(argStr(ApiArg::Hash));
     else if (action == ApiAction::PlaylistMenu)
         onPlaylistMenu(argInt(ApiArg::Type));
     else if (action == ApiAction::MusicPlaylists)
@@ -33,6 +39,8 @@ void MusicSource::request(int sourceId, const QString &action, const QVariantMap
         onHotPlaylistMenu(argInt(ApiArg::Type));
     else if (action == ApiAction::HotPlaylists)
         onHotPlaylists(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
+    else if (action == ApiAction::RecommendPlaylists)
+        onRecommendPlaylists(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
     else if (action == ApiAction::NewSongs)
         onNewSongs(argInt(ApiArg::Type), argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
     else if (action == ApiAction::AllToplist)
@@ -55,12 +63,23 @@ void MusicSource::request(int sourceId, const QString &action, const QVariantMap
         onPersonalFm(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
     else if (action == ApiAction::PersonalRadar)
         onPersonalRadar(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
+    else if (action == ApiAction::UserPlaylists)
+        onUserPlaylists(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
+    else if (action == ApiAction::UserFavoriteSongs)
+        onUserFavoriteSongs(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
+    else if (action == ApiAction::FollowedArtists)
+        onFollowedArtists(argInt(ApiArg::Page, 1), argInt(ApiArg::PageSize, 20));
     else
         deliverError(action, m_sourceId, -1, "unsupported action");
 }
 
 void MusicSource::unsupported(const QString &action)
 {
+    // 列表类 action 未实现时按"空列表"处理，避免页面误报请求失败
+    if (ApiAction::isListAction(action)) {
+        emit resultReady(action, ApiCommon::listResult({}), m_sourceId);
+        return;
+    }
     deliverError(action, m_sourceId, -1, "unsupported action");
 }
 

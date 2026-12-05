@@ -36,6 +36,8 @@ public slots:
 protected:
     void onSearchSongs(const QString &keyword, int type, int page, int pageSize) override;
     void onSearchLyrics(const QString &keyword, int page, int pageSize) override;
+    void onSearchMvs(const QString &keyword, int page, int pageSize, const QString &action) override;
+    void onMvInfo(const QString &mvid) override;
     void onPlaylistMenu(int type) override;
     void onMusicPlaylists(const QString &tagid, int page, int pageSize) override;
     void onCategoryPlaylists(const QString &id, int page, int pageSize) override;
@@ -43,6 +45,7 @@ protected:
     void onRecommendSongs(int page, int pageSize) override;
     void onHotPlaylistMenu(int type) override;
     void onHotPlaylists(int page, int pageSize) override;
+    void onRecommendPlaylists(int page, int pageSize) override;
     void onNewSongs(int type, int page, int pageSize) override;
     void onAllToplist() override;
     void onMusicToplist(int page, int pageSize, int rankid) override;
@@ -54,6 +57,9 @@ protected:
     void onComments(const QString &hash, int page, int pageSize) override;
     void onPersonalFm(int page, int pageSize) override;
     void onPersonalRadar(int page, int pageSize) override;
+    void onUserPlaylists(int page, int pageSize) override;
+    void onUserFavoriteSongs(int page, int pageSize) override;
+    void onFollowedArtists(int page, int pageSize) override;
 
 signals:
     void setCookieRequest(const QString &cookie);
@@ -68,6 +74,7 @@ private:
     QList<CloudWorker *> m_workers;
     QList<QThread *> m_threads;
     int m_next = 0;
+    int m_recommendOffset = 0;
     std::atomic<int> m_quality{1};
     SourceCredentials m_credentials;
 };

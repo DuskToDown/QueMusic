@@ -3,13 +3,12 @@
 //
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 import QtQuick.Dialogs
 import Qt.labs.folderlistmodel
 import QueMusic 1.0
 Item {
     id: filePage
-
 
     property int folderNumber: 0
     property int setMode: 0
@@ -157,7 +156,7 @@ Item {
             for (let i = 0; i < Songs.rowCount(); i++) {
                 const song = Songs.get(i);
                 if (!song || !song.path || filePage.chooseIndex.indexOf(song.songId) === -1) continue;
-                rows.push({ name: song.name, path: song.path, songer: song.singer || "", source: -1 });
+                rows.push({ name: song.name, path: song.path, artist: song.artist || "", source: -1 });
             }
         } else if (filePage.setMode === 4) {
             for (let j = 0; j < localFileModel.count; j++) {
@@ -166,7 +165,7 @@ Item {
                 // 标题/歌手由 LocalMusicScanner 后台解析，不再同步开 TagLib
                 const title = localFileModel.get(j, "title") || "";
                 const artist = localFileModel.get(j, "artist") || "";
-                rows.push({ name: title || localFileModel.get(j, "fileName"), path: path, songer: artist, source: -1 });
+                rows.push({ name: title || localFileModel.get(j, "fileName"), path: path, artist: artist, source: -1 });
             }
         }
         // 一次批量追加，逐条 append 会触发 N 次插入与信号
@@ -223,8 +222,9 @@ Item {
         const rows = [];
         for (let i = 0; i < total; i++) {
             const item = searching ? Songs.searchResults.getRow(i) : Songs.get(i);
-            if (!item || !item.name || !item.path) continue;
-            rows.push({ name: item.tagTitle || item.name, path: item.path, songer: item.tagArtist || item.singer || "", source: -1 });
+            if (item === undefined || item === null) continue;
+            if (!item.name || !item.path) continue;
+            rows.push({ name: item.tagTitle || item.name, path: item.path, artist: item.tagArtist || item.artist || "", source: -1 });
         }
         // 批量接口内部去重，并只发一次插入信号
         const added = rows.length > 0 ? Options.queue.appendBatch(rows) : 0;
@@ -252,7 +252,7 @@ Item {
             const name = row ? (row.title || row.name) : localFileModel.get(i, "fileName");
             const path = row ? row.fileUrl.toString() : localFileModel.get(i, "fileUrl").toString();
             if (!name || !path) continue;
-            rows.push({ name: name, path: path, songer: row ? (row.artist || "") : "", source: -1 });
+            rows.push({ name: name, path: path, artist: row ? (row.artist || "") : "", source: -1 });
         }
         const added = rows.length > 0 ? Options.queue.appendBatch(rows) : 0;
         if (added === 0) {
@@ -472,7 +472,6 @@ Item {
                             }
                         }
 
-
                         Text {
                             x: 72
                             y: 0
@@ -535,7 +534,6 @@ Item {
                                     height: 36
                                     radius: 18
                                     buttonColor: "transparent"
-                                    shadowEnabled: false
                                     tipText: listfolder.path ? "打开文件夹位置" : "应用逻辑文件夹（无磁盘路径）"
                                     onClicked: {
                                         if (listfolder.path) {
@@ -551,7 +549,6 @@ Item {
                                     height: 36
                                     radius: 18
                                     buttonColor: "transparent"
-                                    shadowEnabled: false
                                     tipText: "重命名文件夹"
 
                                     onClicked: {
@@ -571,7 +568,6 @@ Item {
                                     radius: 18
                                     buttonColor: "transparent"
                                     hoverColor: "#dcff9999"
-                                    shadowEnabled: false
                                     tipText: "删除文件夹"
                                     onClicked: {
                                         if(listfolder.folderId !== 1) {
@@ -734,7 +730,6 @@ Item {
                             }
                         }
 
-
                         Text {
                             x: 72
                             z: 3
@@ -807,7 +802,6 @@ Item {
                                     height: 36
                                     radius: 18
                                     buttonColor: "transparent"
-                                    shadowEnabled: false
                                     tipText: "打开文件夹位置"
                                     onClicked: {
                                         if (listLocalfolder.path) {
@@ -823,7 +817,6 @@ Item {
                                     height: 36
                                     radius: 18
                                     buttonColor: "transparent"
-                                    shadowEnabled: false
                                     tipText: "重命名文件夹"
 
                                     onClicked: {
@@ -839,7 +832,6 @@ Item {
                                     radius: 18
                                     buttonColor: "transparent"
                                     hoverColor: "#dcff9999"
-                                    shadowEnabled: false
                                     tipText: "删除文件夹"
                                     onClicked: {
                                         Options.dialog.openSimpleDialog("删除", "这将移除本文件夹，是否删除？",
@@ -886,7 +878,7 @@ Item {
                         }
                         const fileName = filePath.split('/').pop(); // 使用 '/' 分割，取最后一部分
                         if (fileName && filePath) {
-                            importList.push({ name: fileName, path: filePath, singer: "" });
+                            importList.push({ name: fileName, path: filePath, artist: "" });
                         }
                     }
 
@@ -916,17 +908,6 @@ Item {
                 nameRole: "name"
             }
 
-            QMenu {
-                id: songSortMenu
-                model: songSort.options.map(o => o.label)
-                current: songSort.menuIndex
-                onClicked: (i) => {
-                    songSort.selectMenu(i);
-                    songSearchSort.selectMenu(i);
-                    fileView.scrollTop();
-                }
-            }
-
             // 顶栏
             Row {
                 x: 136
@@ -950,7 +931,6 @@ Item {
                     height: 36
                     radius: Style.labelRadius
                     iconCharacter: "\uf095"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "全部加入播放列表"
                     onClicked: {
@@ -962,7 +942,6 @@ Item {
                     height: 36
                     radius: Style.labelRadius
                     iconCharacter: "\uf10c"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "重新解析标签并刷新"
                     onClicked: {
@@ -981,10 +960,21 @@ Item {
                     height: 36
                     radius: Style.labelRadius
                     iconCharacter: "\uf10b"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "排序方式（再次点击反向）"
-                    onClicked: songSortMenu.popup(songSortBtn, 0, songSortBtn.height + 6)
+                    onClicked: songSortMenu.popup(1, songSortBtn.height + 6)
+
+                    QMenu {
+                        id: songSortMenu
+                        model: songSort.options.map(o => o.label)
+                        parent: songSortBtn
+                        current: songSort.menuIndex
+                        onClicked: (i) => {
+                            songSort.selectMenu(i);
+                            songSearchSort.selectMenu(i);
+                            fileView.scrollTop();
+                        }
+                    }
                 }
             }
 
@@ -1019,7 +1009,7 @@ Item {
                 }
             }
 
-            TextField {
+            QTextField {
                 id: filterInput1
                 x: folderMusic.width - width - 24
                 y: 76
@@ -1051,7 +1041,6 @@ Item {
                     iconCharacter: "\uf025"
                     iconSize: 15
                     buttonColor: "transparent"
-                    shadowEnabled: false
                     onClicked: {
                         filterInput1.text = "";
                         Songs.clearSearch();
@@ -1139,7 +1128,7 @@ Item {
                     required property int songId
                     required property string name
                     required property string path
-                    required property string singer
+                    required property string artist
                     required property string tagTitle
                     required property string tagArtist
                     required property string tagCoverUrl
@@ -1159,11 +1148,11 @@ Item {
 
                     readonly property string coverUrl: {
                         if (listfile.tagCoverUrl !== "") return listfile.tagCoverUrl;
-                        if (!listfile.path) return "qrc:/QueMusic/resources/app/musicpic.png";
-                        return MusicApi.readLocalCoverHint(listfile.path) || "qrc:/QueMusic/resources/app/musicpic.png";
+                        if (!listfile.path) return "";
+                        return MusicApi.readLocalCoverHint(listfile.path);
                     }
                     property string songTitle: listfile.tagTitle || listfile.name
-                    property string artistName: listfile.tagArtist || listfile.singer || ""
+                    property string artistName: listfile.tagArtist || listfile.artist || ""
 
                     Behavior on color { ColorAnimation { duration: 120 } }
 
@@ -1174,10 +1163,7 @@ Item {
                         width: 44
                         height: 44
                         image: listfile.coverUrl
-                        radius1: 10
-                        radius2: 10
-                        radius3: 10
-                        radius4: 10
+                        radius: 10
                     }
 
                     Text {
@@ -1218,79 +1204,74 @@ Item {
                         verticalAlignment: Text.AlignVCenter
                         horizontalAlignment: Text.AlignHCenter
                     }
-                    MouseArea {
-                        id: fileArea
+                    Rectangle {
                         width: listfile.width
                         height: 60
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: (mouse) => {
-                            if (mouse.button === Qt.LeftButton) {
-                                if(filePage.setMode === 3) {
-                                    filePage.toggleChoose(listfile.songId);
-                                    return;
+                        radius: Style.labelRadius
+                        color: Theme.hoverColor
+                        opacity: fileArea.hovered ? 1 : 0
+                        Behavior on opacity { NumberAnimation { duration: 128; easing.type: Easing.OutCubic } }
+                        TapHandler {
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            onTapped: (a,button) => {
+                                if (button === Qt.LeftButton) {
+                                    if(filePage.setMode === 3) {
+                                        filePage.toggleChoose(listfile.songId);
+                                    } else {
+                                        filePage.playLocalEntry(listfile.path, listfile.songTitle, listfile.artistName);
+                                    }
+                                } else {
+                                    fileView.menu.index = listfile.index;
+                                    filePage.menuRow = { path: listfile.path, title: listfile.songTitle, artist: listfile.artistName, songId: listfile.songId };
+                                    fileView.menu.popup();
                                 }
-                                filePage.playLocalEntry(listfile.path, listfile.songTitle, listfile.artistName);
-                            } else {
-                                fileView.menu.index = listfile.index;
-                                filePage.menuRow = { path: listfile.path, title: listfile.songTitle,
-                                                     artist: listfile.artistName, songId: listfile.songId };
-                                fileView.menu.popup();
+                                filePage.forceActiveFocus();
                             }
-                            forceActiveFocus();
                         }
-                        Rectangle {
-                            width: listfile.width
-                            height: 60
-                            radius: Style.labelRadius
-                            color: Theme.hoverColor
-                            opacity: fileArea.containsMouse ? 1 : 0
-                            Behavior on opacity { NumberAnimation { duration: 128; easing.type: Easing.OutCubic } }
-                            SButton {
-                                id: fileListAdd
-                                iconCharacter: "\uf095"
-                                x: fileView.toolX
-                                y: 12
-                                width: 36
-                                height: 36
-                                radius: 18
-                                buttonColor: "transparent"
-                                shadowEnabled: false
-                                tipText: "加入播放列表"
-                                onClicked: filePage.enqueueLocalEntry(listfile.path, listfile.songTitle,
-                                                                      listfile.artistName)
+                        HoverHandler {
+                            id: fileArea
+                        }
+                        SButton {
+                            id: fileListAdd
+                            iconCharacter: "\uf095"
+                            x: fileView.toolX
+                            y: 12
+                            width: 36
+                            height: 36
+                            radius: 18
+                            buttonColor: "transparent"
+                            tipText: "加入播放列表"
+                            onClicked: filePage.enqueueLocalEntry(listfile.path, listfile.songTitle,
+                                                                  listfile.artistName)
+                        }
+                        SButton {
+                            id: fileOpen
+                            iconCharacter: "\uf107"
+                            x: fileView.toolX + 38
+                            y: 12
+                            width: 36
+                            height: 36
+                            radius: 18
+                            buttonColor: "transparent"
+                            tipText: "打开所在文件夹"
+                            onClicked: {
+                                filePage.openSongFolder(listfile.path);
                             }
-                            SButton {
-                                id: fileOpen
-                                iconCharacter: "\uf107"
-                                x: fileView.toolX + 38
-                                y: 12
-                                width: 36
-                                height: 36
-                                radius: 18
-                                buttonColor: "transparent"
-                                shadowEnabled: false
-                                tipText: "打开所在文件夹"
-                                onClicked: {
-                                    filePage.openSongFolder(listfile.path);
-                                }
-                            }
-                            SButton {
-                                id: fileDelete
-                                iconCharacter: "\uf08e"
-                                x: fileView.toolX + 76
-                                y: 12
-                                width: 36
-                                height: 36
-                                radius: 18
-                                buttonColor: "transparent"
-                                hoverColor: "#dcff9999"
-                                shadowEnabled: false
-                                tipText: "从当前文件夹移除"
-                                onClicked: {
-                                    Songs.deleteSong(listfile.songId);
-                                    Options.warned("已从文件夹移除", 1);
-                                }
+                        }
+                        SButton {
+                            id: fileDelete
+                            iconCharacter: "\uf08e"
+                            x: fileView.toolX + 76
+                            y: 12
+                            width: 36
+                            height: 36
+                            radius: 18
+                            buttonColor: "transparent"
+                            hoverColor: "#dcff9999"
+                            tipText: "从当前文件夹移除"
+                            onClicked: {
+                                Songs.deleteSong(listfile.songId);
+                                Options.warned("已从文件夹移除", 1);
                             }
                         }
                     }
@@ -1308,17 +1289,6 @@ Item {
         content: Item {
             anchors.fill: parent
 
-            QMenu {
-                id: localSortMenu
-                model: filePage.localSortOptions.map(o => o.label)
-                current: filePage.localSortMenuIndex
-                onClicked: (i) => {
-                    filePage.localSortField = filePage.localSortOptions[i].field;
-                    filePage.localSortReversed = filePage.localSortOptions[i].desc;
-                    localFileView.scrollTop();
-                }
-            }
-
             // 顶栏
             Row {
                 x: 136
@@ -1330,7 +1300,6 @@ Item {
                     radius: Style.labelRadius
                     iconCharacter: "\uf00e"
                     text: "播放"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "播放当前文件夹全部歌曲"
                     onClicked: {
@@ -1342,7 +1311,6 @@ Item {
                     height: 36
                     radius: Style.labelRadius
                     iconCharacter: "\uf095"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "全部加入播放列表"
                     onClicked: {
@@ -1354,7 +1322,6 @@ Item {
                     height: 36
                     radius: Style.labelRadius
                     iconCharacter: "\uf10c"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
                     tipText: "刷新当前文件夹"
                     onClicked: {
@@ -1372,10 +1339,20 @@ Item {
                     height: 36
                     radius: Style.labelRadius
                     iconCharacter: "\uf10b"
-                    shadowEnabled: false
                     buttonColor: Theme.sideColor
-                    tipText: "排序方式（再次点击反向）"
-                    onClicked: localSortMenu.popup(localSortBtn, 0, localSortBtn.height + 6)
+                    tipText: "排序方式"
+                    onClicked: localSortMenu.popup(1, localSortBtn.height + 6)
+                    QMenu {
+                        id: localSortMenu
+                        model: filePage.localSortOptions.map(o => o.label)
+                        current: filePage.localSortMenuIndex
+                        parent: localSortBtn
+                        onClicked: (i) => {
+                            filePage.localSortField = filePage.localSortOptions[i].field;
+                            filePage.localSortReversed = filePage.localSortOptions[i].desc;
+                            localFileView.scrollTop();
+                        }
+                    }
                 }
             }
 
@@ -1410,7 +1387,7 @@ Item {
                 }
             }
 
-            TextField {
+            QTextField {
                 id: filterInput2
                 x: localFolderMusic.width - width - 24
                 y: 76
@@ -1442,7 +1419,6 @@ Item {
                     iconCharacter: "\uf025"
                     iconSize: 15
                     buttonColor: "transparent"
-                    shadowEnabled: false
                     onClicked: {
                         filterInput2.text = "";
                         localFileModel.clearSearch();
@@ -1530,7 +1506,7 @@ Item {
                     required property string artist
                     required property int duration
                     required property int index
-                    required property string coverUrl
+                    required property string cover
                     id: listLocalFile
                     height: 60
                     width: localFileView.width - 16
@@ -1557,25 +1533,15 @@ Item {
                         width: 44
                         height: 44
                         image: {
-                            if (listLocalFile.coverUrl !== "") return listLocalFile.coverUrl;
-                            if (!listLocalFile.rowPath) return "qrc:/QueMusic/resources/app/musicpic.png";
-                            return MusicApi.readLocalCoverHint(listLocalFile.rowPath) || "qrc:/QueMusic/resources/app/musicpic.png";
+                            if (listLocalFile.cover !== "") return listLocalFile.cover;
+                            if (!listLocalFile.rowPath) return "";
+                            return MusicApi.readLocalCoverHint(listLocalFile.rowPath);
                         }
                         radius1: 10
                         radius2: 10
                         radius3: 10
                         radius4: 10
                     }
-
-                    Rectangle {
-                        anchors.fill: parent
-                        radius: Style.labelRadius
-                        color: Theme.hoverColor
-                        opacity: localFileArea.containsMouse ? 1 : 0
-                        z: 1
-                        Behavior on opacity { NumberAnimation { duration: 80 } }
-                    }
-
 
                     Text {
                         height: 60
@@ -1616,71 +1582,66 @@ Item {
                         horizontalAlignment: Text.AlignHCenter
                     }
 
-                    MouseArea {
-                        id: localFileArea
+                    Rectangle {
                         width: listLocalFile.width
                         height: 60
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: (mouse) => {
-                            if (mouse.button === Qt.LeftButton) {
-                                if(filePage.setMode === 4) {
-                                    filePage.toggleChoose(listLocalFile.fileUrl.toString());
-                                    return;
+                        radius: Style.labelRadius
+                        color: Theme.hoverColor
+                        opacity: localFileArea.hovered ? 1 : 0
+                        Behavior on opacity { NumberAnimation { duration: 128; easing.type: Easing.OutCubic } }
+                        TapHandler {
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            onTapped: (a,button) => {
+                                if (button === Qt.LeftButton) {
+                                    if(filePage.setMode === 4) {
+                                        filePage.toggleChoose(listLocalFile.fileUrl.toString());
+                                    } else {
+                                        filePage.playLocalEntry(listLocalFile.fileUrl.toString(), listLocalFile.songTitle, listLocalFile.artistName);
+                                    }
+                                } else {
+                                    localFileView.menu.index = listLocalFile.index;
+                                    filePage.menuRow = { path: listLocalFile.fileUrl.toString(), title: listLocalFile.songTitle, artist: listLocalFile.artistName, songId: -1 };
+                                    localFileView.menu.popup();
                                 }
-                                filePage.playLocalEntry(listLocalFile.fileUrl.toString(), listLocalFile.songTitle, listLocalFile.artistName);
-                            } else {
-                                localFileView.menu.index = listLocalFile.index;
-                                filePage.menuRow = { path: listLocalFile.fileUrl.toString(), title: listLocalFile.songTitle,
-                                                     artist: listLocalFile.artistName, songId: -1 };
-                                localFileView.menu.popup();
+                                filePage.forceActiveFocus();
                             }
-                            forceActiveFocus();
                         }
-                        Rectangle {
-                            width: listLocalFile.width
-                            height: 60
-                            radius: Style.labelRadius
-                            color: Theme.hoverColor
-                            opacity: localFileArea.containsMouse ? 1 : 0
-                            Behavior on opacity { NumberAnimation { duration: 128; easing.type: Easing.OutCubic } }
-                            SButton {
-                                iconCharacter: "\uf095"
-                                x: localFileView.toolX
-                                y: 12
-                                width: 36
-                                height: 36
-                                radius: 18
-                                buttonColor: "transparent"
-                                shadowEnabled: false
-                                tipText: "加入播放列表"
-                                onClicked: filePage.enqueueLocalEntry(listLocalFile.fileUrl.toString(), listLocalFile.songTitle, listLocalFile.artistName)
-                            }
-                            SButton {
-                                iconCharacter: "\uf107"
-                                x: localFileView.toolX + 38
-                                y: 12
-                                width: 36
-                                height: 36
-                                radius: 18
-                                buttonColor: "transparent"
-                                shadowEnabled: false
-                                tipText: "打开所在文件夹"
-                                onClicked: filePage.openSongFolder(listLocalFile.fileUrl.toString());
-                            }
-                            SButton {
-                                iconCharacter: "\uf08e"
-                                x: localFileView.toolX + 76
-                                y: 12
-                                width: 36
-                                height: 36
-                                radius: 18
-                                buttonColor: "transparent"
-                                hoverColor: "#dcff9999"
-                                shadowEnabled: false
-                                tipText: "从本地文件夹移除（移入回收站）"
-                                onClicked: filePage.deleteLocalFile(listLocalFile.fileUrl.toString(), listLocalFile.fileName)
-                            }
+                        HoverHandler {
+                            id: localFileArea
+                        }
+                        SButton {
+                            iconCharacter: "\uf095"
+                            x: localFileView.toolX
+                            y: 12
+                            width: 36
+                            height: 36
+                            radius: 18
+                            buttonColor: "transparent"
+                            tipText: "加入播放列表"
+                            onClicked: filePage.enqueueLocalEntry(listLocalFile.fileUrl.toString(), listLocalFile.songTitle, listLocalFile.artistName)
+                        }
+                        SButton {
+                            iconCharacter: "\uf107"
+                            x: localFileView.toolX + 38
+                            y: 12
+                            width: 36
+                            height: 36
+                            radius: 18
+                            buttonColor: "transparent"
+                            tipText: "打开所在文件夹"
+                            onClicked: filePage.openSongFolder(listLocalFile.fileUrl.toString());
+                        }
+                        SButton {
+                            iconCharacter: "\uf08e"
+                            x: localFileView.toolX + 76
+                            y: 12
+                            width: 36
+                            height: 36
+                            radius: 18
+                            buttonColor: "transparent"
+                            hoverColor: "#dcff9999"
+                            tipText: "从本地文件夹移除（移入回收站）"
+                            onClicked: filePage.deleteLocalFile(listLocalFile.fileUrl.toString(), listLocalFile.fileName)
                         }
                     }
                 }

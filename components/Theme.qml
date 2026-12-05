@@ -6,6 +6,7 @@ pragma Singleton
 import QtQuick
 
 QtObject {
+    readonly property real wheelStep: Qt.styleHints ? Qt.styleHints.wheelScrollLines * 0.25 : 0.75
     //主色
     property color themeColor: "#3481fa"
     // 不随颜色改变属性

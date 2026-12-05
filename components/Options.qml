@@ -3,16 +3,16 @@
 //
 pragma Singleton
 import QtQuick
-import QtQuick.Controls.Basic
+
 import QueMusic 1.0
 
 QtObject {
     // 跨文件共享对象：main.qml 启动时注入
-    property QueueModel queue
+    property QueueModel queue: Playback.queue
     property QAlertDialog dialog
     property DesktopPlayer desktop
-    property SmtcBridge smtc
     readonly property bool isMacOS: Qt.platform.os === "osx"
+    readonly property color cardColor: Style.backmode === 0 ? Theme.primaryColor : Theme.primaryBlurColor
 
     property Item mainLayout
     property GetWave getWave
@@ -20,26 +20,22 @@ QtObject {
     property QOptionDialog picWatch
     property SongInfoDialog songInfo
     property FavoriteFolderDialog favPicker
-    property CoverHelper coverHelper
-    property Loader desktopPlayerLoader
-    property Loader desktopLyricsLoader
     property NumberAnimation openMaxLyric
     property NumberAnimation settingOutAnime
-    property TextField mainSearchInput
+    property QTextField mainSearchInput
+    property QTip mainTip
 
     // main状态
     property int exitIndex: 0          // 要求主界面切到的页
     property bool homeLoaded: false    // 首页是否已加载
     property bool recordingShortCut: false
-    readonly property int versionCode: 72
-    readonly property int pluginApi: 10
+    readonly property int versionCode: 81
+    readonly property int pluginApi: 20
     property string searchText: ""
+    property int searchTab: 0
     property bool isSmall: Style.leftBarMode === 0 ? (mainLayout ? mainLayout.width < 1080 : false) : Style.leftBarMode === 1 ? false : true
     property real barWidth: isSmall ? 74 : 210
     Behavior on barWidth { NumberAnimation { duration: 240; easing.type: Easing.OutExpo } }
-
-    // 最后播放的歌曲（关闭软件时保存，下次打开首页显示）
-    property OptionsLastSongs lastSongs: OptionsLastSongs {}
 
     signal changeOptions()
     signal exit()
@@ -48,7 +44,7 @@ QtObject {
     signal warned(string text, int type)
     signal reSearch()
 
-    readonly property bool darkis: Style.theme === 0 ? false : Style.theme === 1 ? true : Application.styleHints.colorScheme === Qt.ColorScheme.Dark
+    readonly property bool darkis: Style.theme === 0 ? false : Style.theme === 1 ? true : Qt.styleHints.colorScheme === Qt.ColorScheme.Dark
     onDarkisChanged: Options.changeTheme()
 
     onChangeTheme: {
@@ -77,7 +73,7 @@ QtObject {
             Theme.borderColor = darkis ? "#18ffffff" : Qt.hsva(hue, 0.02, 0.97, 1.0);
             Theme.blurOverlayColor = darkis ? Qt.hsva(hue, 0.05, 0.115, 0.65) : Qt.hsva(hue, 0.01, 1.0, 0.55);
             Theme.blurSecondaryColor = darkis ? Qt.hsva(hue, 0.06, 0.185, 0.62) : Qt.hsva(hue, 0.02, 0.97, 0.55);
-            Theme.shadowColor = darkis ? Qt.rgba(0, 0, 0, 0.42) : Qt.hsva(hue, 0.9, 0.2, 0.1);
+            Theme.shadowColor = darkis ? Qt.rgba(0, 0, 0, 0.36) : Qt.hsva(hue, 0.9, 0.2, 0.08);
             Theme.themeShadowColor = darkis ? Qt.hsva(hue, Math.min(seedSat * 0.63, 0.55), 0.96, 0.22) : Qt.hsva(hue, 1.0, 0.6, 0.3);
             break;
 
@@ -129,7 +125,7 @@ QtObject {
                 Theme.blurOverlayColor = Qt.rgba(m3SurfaceDark.r, m3SurfaceDark.g, m3SurfaceDark.b, 0.62);
                 Theme.blurSecondaryColor = Qt.rgba(m3SurfaceContainerDark.r, m3SurfaceContainerDark.g, m3SurfaceContainerDark.b, 0.62);
 
-                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.45);
+                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.36);
                 Theme.themeShadowColor = Qt.rgba(m3PrimaryDark.r, m3PrimaryDark.g, m3PrimaryDark.b, 0.30);
             } else {
                 // 浅色（保持原逻辑）
@@ -154,7 +150,7 @@ QtObject {
                 Theme.blurOverlayColor = Qt.rgba(m3NeutralLight.r, m3NeutralLight.g, m3NeutralLight.b, 0.55);
                 Theme.blurSecondaryColor = Qt.rgba(m3NeutralVariantLight.r, m3NeutralVariantLight.g, m3NeutralVariantLight.b, 0.55);
 
-                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.10);
+                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.08);
                 Theme.themeShadowColor = Qt.rgba(m3PrimaryLight.r, m3PrimaryLight.g, m3PrimaryLight.b, 0.30);
             }
             break;
@@ -183,7 +179,7 @@ QtObject {
                 Theme.blurSecondaryColor = Qt.rgba(0.173, 0.173, 0.173, 0.62);
 
                 Theme.containOutColor = accent;
-                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.35);
+                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.32);
                 Theme.themeShadowColor = Qt.rgba(accent.r, accent.g, accent.b, 0.22);
             } else {
                 // 浅色（保持原逻辑）
@@ -205,7 +201,7 @@ QtObject {
                 Theme.blurSecondaryColor = Qt.rgba(0.98, 0.98, 0.98, 0.55);
 
                 Theme.containOutColor = Qt.hsva(hue, 1.0, 0.72, 1.0);
-                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.08);
+                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.07);
                 Theme.themeShadowColor = Qt.rgba(0, 0.37, 0.72, 0.20);
             }
             break;
@@ -305,7 +301,7 @@ QtObject {
                 Theme.blurOverlayColor = Qt.rgba(myNeutralDark.r, myNeutralDark.g, myNeutralDark.b, 0.62);
                 Theme.blurSecondaryColor = Qt.rgba(mySurfaceContainerD.r, mySurfaceContainerD.g, mySurfaceContainerD.b, 0.62);
 
-                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.45);
+                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.36);
                 Theme.themeShadowColor = Qt.rgba(myPrimary.r, myPrimary.g, myPrimary.b, 0.30);
             } else {
                 // 浅色（保持原逻辑）
@@ -330,10 +326,12 @@ QtObject {
                 Theme.blurOverlayColor = Qt.rgba(myNeutralLight.r, myNeutralLight.g, myNeutralLight.b, 0.55);
                 Theme.blurSecondaryColor = Qt.rgba(mySurfaceContainerHL.r, mySurfaceContainerHL.g, mySurfaceContainerHL.b, 0.55);
 
-                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.10);
+                Theme.shadowColor = Qt.rgba(0, 0, 0, 0.08);
                 Theme.themeShadowColor = Qt.rgba(myPrimary.r, myPrimary.g, myPrimary.b, 0.28);
             }
             break;
         }
     }
+
+    property Item musicpic// 默认回退图片
 }

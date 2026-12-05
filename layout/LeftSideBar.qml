@@ -10,6 +10,7 @@ Rectangle {
     z: 1
     id: sidebar
     width: Options.barWidth
+    property alias sidebarBottom: sidebarBottomSlot
     property color choiceColor: Theme.hoverColor
     property color choiceTextColor: Theme.fontColor
     property int choiceIndex: 0
@@ -32,7 +33,7 @@ Rectangle {
             }
         }
         function onExit(): void {
-            if(sidebar.mainCont.pageIndex === 5 && Options.exitIndex <= 1 ) {
+            if(sidebar.mainCont.pageIndex === 6 && Options.exitIndex <= 1 ) {
                 sidebar.mainCont.contentIndexed(sidebar.choiceIndex)
                 MusicApi.searchSongsResults.clear()
             }
@@ -129,8 +130,8 @@ Rectangle {
             x: 15
             width: 24
             height: 24
-            source: "qrc:/QueMusic/resources/icon.ico"
-            sourceSize: Qt.size(24, 24)
+            source: "qrc:/QueMusic/resources/icon.png"
+            sourceSize: Qt.size(48, 48)
         }
         Text {
             id: appText
@@ -184,6 +185,7 @@ Rectangle {
         ListElement { display: "收藏"; iconChar: "\uf0c1" }
         ListElement { display: "本地"; iconChar: "\uf0f5" }
         ListElement { display: "下载"; iconChar: "\uf00f" }
+        ListElement { display: "账户"; iconChar: "\uf055" }
     }
 
     Repeater {
@@ -208,7 +210,7 @@ Rectangle {
 
             readonly property bool isSelected: sidebar.choiceIndex === index
 
-            scale: 1.0
+            scale: tapArea.pressed ? 0.96 : 1.0
             Behavior on color { ColorAnimation { duration: 120; easing.type: Easing.OutCubic } }
             Behavior on scale { NumberAnimation { duration: 80; easing.type: Easing.OutCubic } }
             //Behavior on width { NumberAnimation { duration: 240; easing.type: Easing.OutExpo } }
@@ -219,7 +221,7 @@ Rectangle {
                 anchors.fill: parent
                 radius: Style.labelRadius
                 color: Theme.hoverColor
-                opacity: barMouse.containsMouse ? 1 : 0
+                opacity: hoverArea.hovered ? 1 : 0
                 Behavior on opacity { NumberAnimation { duration: 80 } }
             }
 
@@ -252,24 +254,21 @@ Rectangle {
                 verticalAlignment: Text.AlignVCenter
             }
 
-
-            MouseArea {
-                id: barMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                onPressed: navDelegate.scale = 0.96
-                onReleased: navDelegate.scale = 1.0
-                onCanceled: navDelegate.scale = 1.0
-                onClicked: {
+            TapHandler {
+                id: tapArea
+                onTapped: {
                     sidebar.indexed(navDelegate.index);
                     sidebar.mainCont.contentIndexed(navDelegate.index);
-                    forceActiveFocus();
+                    sidebar.forceActiveFocus();
                 }
+            }
+            HoverHandler {
+                id: hoverArea
             }
         }
     }
 
-    // 扩展点：侧边栏底部
+    // 插件容器：侧边栏底部
     Column {
         id: sidebarBottomSlot
         x: 15
@@ -277,6 +276,5 @@ Rectangle {
         spacing: 4
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 12
-        PluginSlot { slotName: "sidebar.bottom"; target: sidebarBottomSlot }
     }
 }

@@ -3,10 +3,10 @@
 //
 import QtQuick
 import QueMusic 1.0
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 import QtQuick.Effects
 
-Button {
+AbstractButton {
     id: root
 
     // ==== 外部接口 ====

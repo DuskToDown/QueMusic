@@ -3,7 +3,6 @@
 //
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import QueMusic 1.0
 
@@ -27,7 +26,7 @@ QOptionDialog {
             return coverPick
         if (embeddedCover !== "")
             return embeddedCover
-        return "qrc:/QueMusic/resources/app/musicpic.png"
+        return ""
     }
 
     function edit(path: string, src: int): void {
@@ -35,7 +34,7 @@ QOptionDialog {
         filePath = path
         source = src
         coverPick = ""
-        embeddedCover = path !== "" ? (Options.coverHelper.findEmbeddedCover(path) || "") : ""
+        embeddedCover = path !== "" ? (Playback.coverHelper.findEmbeddedCover(path) || "") : ""
         values = {
             title: info.title || info.fileName.replace(/\.[^.]+$/, ""),
             artist: info.artist || "",
@@ -127,7 +126,7 @@ QOptionDialog {
             font.pixelSize: Style.textmain
             opacity: 0.65
         }
-        TextArea {
+        QTextArea {
             id: lyricsArea
             width: parent.width
             color: Theme.fontColor

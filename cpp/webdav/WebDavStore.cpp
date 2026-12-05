@@ -3,8 +3,8 @@
 //
 #include "WebDavStore.h"
 #include "WebDavClient.h"
+#include "AppSettings.h"
 
-#include <QSettings>
 #include <QUuid>
 
 #ifdef Q_OS_WIN
@@ -121,8 +121,7 @@ QVariantList WebDavStore::servers() const
 
 void WebDavStore::load()
 {
-    QSettings settings;
-    m_servers = settings.value(QStringLiteral("webdav/servers")).toList();
+    m_servers = AppSettings::value(QStringLiteral("webdav"), QStringLiteral("servers")).toList();
     m_publicDirty = true;
 }
 
@@ -130,8 +129,8 @@ void WebDavStore::save() const
 {
     m_publicDirty = true;                           // 配置变了，脱敏副本要重建
     m_authCacheId.clear();                          // 配置变了，缓存的鉴权头作废
-    QSettings settings;
-    settings.setValue(QStringLiteral("webdav/servers"), m_servers);
+    AppSettings::setValue(QStringLiteral("webdav"), QStringLiteral("servers"), m_servers);
+    AppSettings::sync();
 }
 
 int WebDavStore::indexOf(const QString &id) const
@@ -250,6 +249,40 @@ void WebDavStore::rememberSidecars(const QString &audioUrl, const QString &lyric
 QVariantMap WebDavStore::sidecarsOf(const QString &audioUrl) const
 {
     return m_sidecars.value(audioUrl);
+}
+
+void WebDavStore::testServer(const QString &id)
+{
+    const int index = indexOf(id);
+    if (index < 0) {
+        emit testFinished(id, false, QStringLiteral("服务器不存在"));
+        return;
+    }
+    if (!m_client)
+        m_client = new WebDavClient(this);
+    const QVariantMap server = m_servers.at(index).toMap();
+    m_client->listDir(QUrl(field(server, "url")), authHeader(id),
+                      [this, id](const QList<WebDavClient::Entry> &entries, const QString &error) {
+                          emit testFinished(id, error.isEmpty(),
+                                            error.isEmpty()
+                                                ? QStringLiteral("连接成功，目录 %1 项").arg(entries.size())
+                                                : error);
+                      });
+}
+
+QString WebDavStore::lastDir(const QString &id) const
+{
+    return AppSettings::value(QStringLiteral("WebDav"), QStringLiteral("dir_") + id).toString();
+}
+
+void WebDavStore::rememberDir(const QString &id, const QString &url)
+{
+    if (id.isEmpty() || url.isEmpty())
+        return;
+    const QString key = QStringLiteral("dir_") + id;
+    if (AppSettings::value(QStringLiteral("WebDav"), key).toString() == url)
+        return;
+    AppSettings::setValue(QStringLiteral("WebDav"), key, url);
 }
 
 QString WebDavStore::userOf(const QString &id) const

@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 QueMusic Contributors
 //
 import QtQuick
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 import QtQuick.Effects
 import QueMusic 1.0
 
@@ -13,6 +13,7 @@ Rectangle {
     color: Style.noOpacityControl ? (Style.coverColorControl ? mainColor : Theme.primaryColor) : Theme.primaryBlurColor
     clip: false
     property int musicInfoX: 100
+    property alias playerBarSlot: playerRow
     signal centerChange()
     property color mainColor: Qt.hsva(Theme.themeColor.hsvHue, Theme.themeColor.hsvSaturation * 0.6, Options.darkis ? Theme.themeColor.hsvValue * 0.5 + 0.1 : Theme.themeColor.hsvValue * 0.5 + 0.2, 1.0);
     property color secondColor: Qt.hsva(mainColor.hsvHue + 0.05, mainColor.hsvSaturation * 0.8, mainColor.hsvValue + 0.08, 1.0);
@@ -26,7 +27,6 @@ Rectangle {
         GradientStop { position: 0.8; color: musicControlMin.secondColor }
     }
 
-
     // 秒级中间层：position 以 20Hz 刷新，直接绑到文本会每秒重建字符串 20 次
     readonly property int posSec: Math.floor(Playback.player.position / 1000)
 
@@ -34,8 +34,6 @@ Rectangle {
         const seconds = posSec % 60;
         return Math.floor(posSec / 60) + ':' + (seconds < 10 ? '0' + seconds : seconds);
     }
-
-
 
     function parseArtists(raw: string): var {
         const parts = raw.split(/\s*[\/、,，&;&；]\s*/);
@@ -55,7 +53,7 @@ Rectangle {
         MusicApi.searchSongsResults.clear();
         Options.mainSearchInput.text = name;
         MusicApi.nowIndex = 0;
-        mainContent.contentIndexed(5);
+        mainContent.contentIndexed(6);
         MusicApi.searchSongs(name, MusicApi.nowIndex, 1, 20);
         Options.exitIndex = 1;
     }
@@ -140,16 +138,21 @@ Rectangle {
             color: "#ffffff"
             border.color: Theme.themeColor
             border.width: 2.5
-            ToolTip {
-                visible: parent.visible
-                text: musicControlMin.mediaTime
-                horizontalPadding: 10
-                background: Rectangle {
-                    anchors.fill: parent
-                    color: "#fcfdff"
-                    border.width: 2
-                    radius: height
-                    border.color: "#cccdcf"
+            Rectangle {
+                x: Math.max(0, Math.min(progressSlider.width - width, parent.x + parent.width / 2 - width / 2)) - parent.x
+                y: - 32
+                height: 26
+                width: timeText.width + 16
+                color: "#fcfdff"
+                border.width: 2
+                radius: height
+                border.color: "#cccdcf"
+                Text {
+                    id: timeText
+                    anchors.centerIn: parent
+                    text: musicControlMin.mediaTime
+                    font.pixelSize: Style.text
+                    color: "#444547"
                 }
             }
         }
@@ -172,13 +175,15 @@ Rectangle {
             height: 50
             clip: false
             x: 24
-            source: Image {
+            source: image.status === Image.Ready ? image : Options.musicpic
+            Image {
+                id: image
                 width: 50
                 height: 50
                 fillMode: Image.PreserveAspectCrop
                 visible: false
                 cache: Config.picCache
-                source: Playback.player.urlStr || "qrc:/QueMusic/resources/app/musicpic.png"
+                source: Playback.player.urlStr
                 sourceSize: Qt.size(64, 64)
             }
             maskEnabled: true
@@ -207,27 +212,28 @@ Rectangle {
             font.bold: true
             font.pixelSize: 15
             verticalAlignment: Text.AlignVCenter
-            color: titleDisplayMouse.containsMouse ? Theme.themeColor : musicControlMin.iconColor
+            color: titleDisplayHover.hovered ? Theme.themeColor : musicControlMin.iconColor
 
-            MouseArea {
-                id: titleDisplayMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                acceptedButtons: Qt.LeftButton | Qt.RightButton
-                onClicked: (mouse) => {
-                    if (mouse.button === Qt.RightButton) {
+            QTip {
+                visible: titleDisplayHover.hovered
+                text: "右键搜索"
+            }
+            TapHandler {
+                acceptedButtons: Qt.AllButtons
+                gesturePolicy: TapHandler.ReleaseWithinBounds
+                onTapped: (a,button) => {
+                    if (button === Qt.RightButton) {
                         // 右键保留原有搜索菜单
                         if(!Playback.musicTitle)  return;
                         titleMenu.popup();
-                        return;
+                    } else {
+                        musicControlMin.centerChange();
                     }
-                    musicControlMin.centerChange();
                 }
-                QTip {
-                    visible: titleDisplayMouse.containsMouse
-                    text: "右键搜索"
-                }
+            }
+            HoverHandler {
+                id: titleDisplayHover
+                cursorShape: Qt.PointingHandCursor
             }
             // 右键弹出菜单再搜索，左键直接打开全屏播放器
             QMenu {
@@ -249,29 +255,30 @@ Rectangle {
             font.bold: false
             font.pixelSize: 13
             verticalAlignment: Text.AlignVCenter
-            color: artistDisplayMouse.containsMouse ? Theme.themeColor : musicControlMin.iconColor
+            color: artistDisplayHover.hovered ? Theme.themeColor : musicControlMin.iconColor
 
-            MouseArea {
-                id: artistDisplayMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+            QTip {
+                visible: artistDisplayHover.hovered
+                text: "右键搜索"
+            }
+            TapHandler {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
-                onClicked: (mouse) => {
-                    if (mouse.button === Qt.RightButton) {
+                gesturePolicy: TapHandler.ReleaseWithinBounds
+                onTapped: (a,button) => {
+                    if (button === Qt.RightButton) {
                         // 右键保留原有搜索菜单（多歌手选择）
                         if(!Playback.musicArtist)  return; //本地音乐没有歌手信息时，忽略
                         const artists = musicControlMin.parseArtists(Playback.musicArtist);
                         artistMenu.model = artists;// 多歌手,弹菜单
                         artistMenu.popup();
-                        return;
+                    } else {
+                        musicControlMin.centerChange();
                     }
-                    musicControlMin.centerChange();
                 }
-                QTip {
-                    visible: artistDisplayMouse.containsMouse
-                    text: "右键搜索"
-                }
+            }
+            HoverHandler {
+                id: artistDisplayHover
+                cursorShape: Qt.PointingHandCursor
             }
             //多位歌手时，显示菜单
             QMenu {
@@ -306,7 +313,6 @@ Rectangle {
                 const e = q.get(i)
                 return e && FavoriteSongs.isFavorite(e.path, "song") ? Theme.themeColor : musicControlMin.iconColor
             }
-            shadowEnabled: false
             onClicked: {
                 const i = Options.queue.playListIndex
                 if (i < 0 || i >= Options.queue.count) return
@@ -329,7 +335,6 @@ Rectangle {
             buttonColor: "transparent"
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
-            shadowEnabled: false
             visible: Options.queue.count > 0 && Options.queue.playListIndex >= 0
                      && Options.queue.playListIndex < Options.queue.count
                      && Options.queue.get(Options.queue.playListIndex).source !== -1
@@ -358,7 +363,6 @@ Rectangle {
             buttonColor: "transparent"
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
-            shadowEnabled: false
             iconSize: Style.texticon + 1
             onClicked: {
                 Playback.cycleIndex = Playback.cycleIndex < 3 ? Playback.cycleIndex + 1 : 0;
@@ -374,7 +378,6 @@ Rectangle {
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
             iconSize: Style.texticonH
-            shadowEnabled: false
             onClicked: Playback.previous()
             tipText: "上一首"
         }
@@ -383,13 +386,24 @@ Rectangle {
             width: 46
             height: 46
             radius: 46
-            buttonColor: Theme.sideBlurColor
+            buttonColor: Style.coverColorControl && Style.noOpacityControl ? Theme.sideBlurColor : Theme.themeColor
             hoverColor: Theme.hoverColor
-            iconColor: musicControlMin.iconColor
+            iconColor: Style.coverColorControl && Style.noOpacityControl ? musicControlMin.iconColor : Theme.secondaryColor
             iconSize: Style.texticonH
-            shadowEnabled: false
             onClicked: Playback.togglePlay()
             tipText: Playback.inplay ? "暂停" : "播放"
+            iconOpacity: Playback.isLoading ? 0 : 1
+            Behavior on iconOpacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+            AnimatedImage {
+                x: 12
+                y: 12
+                width: 22
+                height: 22
+                source: Options.darkis ? "qrc:/QueMusic/resources/loader-dark.gif" : "qrc:/QueMusic/resources/loader-light.gif"
+                playing: Playback.isLoading
+                visible: opacity !== 0
+                opacity: 1 - parent.iconOpacity
+            }
         }
         SButton {
             iconCharacter: "\uf0d9"
@@ -400,7 +414,6 @@ Rectangle {
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
             iconSize: Style.texticonH
-            shadowEnabled: false
             onClicked: Playback.next(false)
             tipText: "下一首"
         }
@@ -413,7 +426,6 @@ Rectangle {
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
             iconSize: Style.texticon + 1
-            shadowEnabled: false
             onClicked: musicControlMin.openPlayerOptions()
             tipText: "播放器控制"
         }
@@ -430,9 +442,6 @@ Rectangle {
         z: 2
         height: 40
         clip: false
-
-        // 扩展点：底栏（时间之前）
-        PluginSlot { slotName: "player"; target: playerRow }
 
         Text {
             height: 40
@@ -453,7 +462,6 @@ Rectangle {
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
             iconSize: Style.texticon + 1
-            shadowEnabled: false
             onClicked: {
                 if(musicInfo.visible) {
                     musicInfo.close();
@@ -472,22 +480,18 @@ Rectangle {
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
             iconSize: Style.texticon + 2
-            shadowEnabled: false
             onHoveredChanged: {
                 if(hovered) {
-                    volumeControl.delay = 360
-                    volumeControl.open();
+                    vcTimer.restart();
                 } else {
-                    if(!volumeControl.visible) {
-                        volumeControl.close();
-                    }
+                    vcTimer.running = false;
                 }
             }
             onClicked: {
                 if(volumeControl.visible) {
                     volumeControl.close();
                 } else {
-                    volumeControl.delay = 0
+                    volumeControl.hoverMode = false;
                     volumeControl.open();
                 }
             }
@@ -506,7 +510,6 @@ Rectangle {
             buttonColor: "transparent"
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
-            shadowEnabled: false
             iconSize: Style.texticon + 1
             onClicked: {
                 if(Options.desktop.visible) {
@@ -526,7 +529,6 @@ Rectangle {
             hoverColor: Theme.hoverColor
             iconColor: musicControlMin.iconColor
             iconSize: Style.texticon + 2
-            shadowEnabled: false
             onClicked: {
                 if(playList.visible) {
                     playList.close();
@@ -538,12 +540,9 @@ Rectangle {
         }
     }
 
-    MouseArea {
-        z: 0
-        anchors.fill: parent
-        onClicked: {
-            musicControlMin.centerChange();
-        }
+    TapHandler {
+        gesturePolicy: TapHandler.ReleaseWithinBounds
+        onTapped: musicControlMin.centerChange();
     }
 
     // 收藏当前曲目：弹收藏夹选择
@@ -562,19 +561,31 @@ Rectangle {
 
     function openPlayerOptions(): void { playerOptions.open() }
 
+    Timer {
+        id: vcTimer
+        interval: 320
+        onTriggered: {
+            if(!volumeControl.visible) {
+                volumeControl.hoverMode = true;
+                volumeControl.open();
+            }
+        }
+    }
+
     ToolTip {
         id: volumeControl
-        margins: 0
         parent: Overlay.overlay
+        margins: 0
         width: 180
         height: 40
         verticalPadding: 5
         leftPadding: 10
         rightPadding: 40
-        delay: 360
+        delay: 0
         closePolicy: Popup.CloseOnPressOutside
         x: parent.width - 230
         y: parent.height - 110
+        property bool hoverMode: false
         background: QBlurCard {
             anchors.fill: parent
             clip: false
@@ -592,7 +603,12 @@ Rectangle {
             valueText: Math.floor(value)
             value: Playback.volume * 100
             onMoved: {
-                Playback.setVolume(value / 100)
+                Playback.setVolume(value / 100);
+            }
+            onHoveredChanged: {
+                if(!hovered && volumeControl.hoverMode) {
+                    volumeControl.close();
+                }
             }
         }
         enter: Transition {

@@ -4,6 +4,7 @@
 #include "AudioEngine.h"
 
 #include "AudioSpectrumSink.h"
+#include "AppSettings.h"
 
 #include <QAudio>
 #include <QAudioSink>
@@ -14,13 +15,48 @@
 #include <QJsonDocument>
 #include <QMediaDevices>
 #include <QMetaObject>
-#include <QSettings>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
 
 #include <chrono>
 #include <cstring>
+
+#ifdef Q_OS_WIN
+#  include <windows.h>
+#  include <avrt.h>
+
+namespace {
+// 音频渲染线程：交给 MMCSS 的 Audio 类调度，系统忙时优先保证不断音
+void markAudioThread()
+{
+    static thread_local bool marked = false;
+    if (marked)
+        return;
+    marked = true;
+    DWORD taskIndex = 0;
+    if (HANDLE handle = AvSetMmThreadCharacteristicsW(L"Audio", &taskIndex)) {
+        AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
+        return;
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+}
+
+void markDecodeThread()
+{
+    static thread_local bool marked = false;
+    if (marked)
+        return;
+    marked = true;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+}
+} // namespace
+#else
+namespace {
+void markAudioThread() {}
+void markDecodeThread() {}
+} // namespace
+#endif
 
 namespace {
 
@@ -32,11 +68,14 @@ constexpr qint64 kSeekThrottleMs = 90;
 
 constexpr int kBufferMsMin = 10;
 constexpr int kBufferMsMax = 100;
-constexpr int kBufferMsDefault = 30;
+constexpr int kBufferMsDefault = 50;
 
-constexpr int kMinBufferFrames = 256;
+constexpr int kMinBufferFrames = 1024;
 
 constexpr int kClickGuardMs = 12;
+constexpr int kResumeFadeMs = 180;
+constexpr int kReconcileMs = 250;
+constexpr int kReconcileLimitMs = 20000;
 
 qint64 steadyMs()
 {
@@ -67,18 +106,18 @@ QString toSourceUrl(const QUrl &url)
     return raw;
 }
 
-int framesForBytes(const QAudioFormat &format, qsizetype bytes)
-{
-    const int frameBytes = format.bytesPerFrame();
-    return frameBytes > 0 ? int(bytes / frameBytes) : 0;
-}
-
 QString deviceIdOf(const QAudioDevice &device)
 {
     return QString::fromUtf8(device.id());
 }
 
 constexpr int kDeviceRefreshMs = 250;
+
+void traceAudio(const QString &text)
+{
+    if (qEnvironmentVariableIsSet("QUEMUSIC_AUDIO_TRACE"))
+        qInfo().noquote() << "[audio]" << text;
+}
 
 }
 
@@ -114,11 +153,7 @@ AudioEngine::AudioEngine(QObject *parent)
     refreshDeviceList();
     if (!deviceExists(m_deviceId))
         m_deviceId.clear();
-    {
-        QMutexLocker lock(&m_paramMutex);
-        m_eqSnapshot = m_eq;
-        m_paramsPending.store(true, std::memory_order_release);
-    }
+    markParamsPending();
 
     m_outputContext = new QObject;
     m_outputContext->moveToThread(&m_outputThread);
@@ -144,6 +179,11 @@ AudioEngine::AudioEngine(QObject *parent)
     connect(m_deviceTimer, &QTimer::timeout, this, &AudioEngine::refreshDevices);
     connect(&m_devices, &QMediaDevices::audioOutputsChanged,
             this, &AudioEngine::scheduleDeviceRefresh);
+
+    m_reconcileTimer = new QTimer(this);
+    m_reconcileTimer->setSingleShot(true);
+    m_reconcileTimer->setInterval(kReconcileMs);
+    connect(m_reconcileTimer, &QTimer::timeout, this, &AudioEngine::reconcile);
 }
 
 AudioEngine::~AudioEngine()
@@ -153,6 +193,7 @@ AudioEngine::~AudioEngine()
     if (m_saveTimer && m_saveTimer->isActive()) {
         m_saveTimer->stop();
         saveSettings();
+        AppSettings::sync();
     }
     m_quit.store(true);
     stopThread();
@@ -276,30 +317,47 @@ bool AudioEngine::setupSink()
 
     m_audioFrozen.store(true, std::memory_order_release);
 
+    bool parked = true;
     if (m_thread.joinable()) {
-        for (int i = 0; i < 200 && !m_decodeParked.load(std::memory_order_acquire); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        {
+            std::unique_lock<std::mutex> lock(m_parkMutex);
+            parked = m_parkCv.wait_for(lock, std::chrono::milliseconds(20), [this] {
+                return m_decodeParked.load(std::memory_order_acquire);
+            });
+        }
+        if (!parked) {
+            // 常规取不到才打断：解码线程可能阻塞在 readFrames() 里
+            m_decoder.abort();
+            std::unique_lock<std::mutex> lock(m_parkMutex);
+            parked = m_parkCv.wait_for(lock, std::chrono::milliseconds(500), [this] {
+                return m_decodeParked.load(std::memory_order_acquire);
+            });
+            m_decoder.clearAbort();
+        }
     }
     m_decodeActive.store(false, std::memory_order_relaxed);
 
-    invokeOnOutput([this, rate, channels] {
+    invokeOnOutput([this, rate, channels, parked] {
         m_dsp.prepare(double(rate));
         m_stretch.prepare(channels, rate);
         m_stretchIn.resize(size_t(kMaxStretchInputFrames) * size_t(qMax(1, channels)));
         m_scratch.resize(size_t(kMaxChunkFrames) * size_t(qMax(1, channels)));
+        if (!parked) {
+            // 解码线程未确认停止：宁可不重建，也不能让写者读到正在换的缓冲
+            qWarning() << "[audio] 解码线程未停下，跳过环形缓冲重建";
+            return;
+        }
         for (auto &ring : m_rings)
             ring.configure(kRingSeconds * rate, channels);
     });
 
+    // 复位停放标志，下一次重建必须等到解码线程重新确认
+    m_decodeParked.store(false, std::memory_order_release);
     m_audioFrozen.store(false, std::memory_order_release);
     m_ringGen.store(0, std::memory_order_relaxed);
     m_ringBaseMs.store(0.0, std::memory_order_relaxed);
 
-    {
-        QMutexLocker lock(&m_paramMutex);
-        m_eqSnapshot = m_eq;
-        m_paramsPending.store(true, std::memory_order_release);
-    }
+    markParamsPending();
 
     invokeOnOutput([&] {
         m_sink = new QAudioSink(device, m_format);
@@ -340,6 +398,7 @@ void AudioEngine::invokeOnOutput(std::function<void()> fn)
 
 void AudioEngine::teardownSink()
 {
+    m_sinkRunning.store(false, std::memory_order_release);
     if (!m_sink)
         return;
     invokeOnOutput([this] {
@@ -351,22 +410,31 @@ void AudioEngine::teardownSink()
     });
 }
 
-void AudioEngine::startSink()
+void AudioEngine::startSink(bool flush)
 {
     if (!m_sink || !m_io)
         return;
-    invokeOnOutput([this] {
+    invokeOnOutput([this, flush] {
         if (!m_sink || !m_io)
             return;
-        if (m_sink->state() == QAudio::SuspendedState)
-            m_sink->resume();
-        else if (m_sink->state() == QAudio::StoppedState)
+        const QAudio::State state = m_sink->state();
+        if (state == QAudio::StoppedState) {
             m_sink->start(m_io);
+        } else if (flush) {
+            m_sink->stop();
+            m_sink->start(m_io);
+        } else if (state == QAudio::SuspendedState) {
+            m_sink->resume();
+        }
+        const QAudio::State now = m_sink->state();
+        m_sinkRunning.store(now == QAudio::ActiveState || now == QAudio::IdleState,
+                            std::memory_order_release);
     });
 }
 
 void AudioEngine::stopSink()
 {
+    m_sinkRunning.store(false, std::memory_order_release);
     if (!m_sink)
         return;
     invokeOnOutput([this] {
@@ -394,6 +462,13 @@ void AudioEngine::setSource(const QUrl &url)
         return;
     clearNextSource();
     m_autoSwitchPending.store(false, std::memory_order_release);
+    m_wantPlay.store(false, std::memory_order_release);
+    if (m_opening.load(std::memory_order_acquire))
+        m_decoder.abort();
+    m_openRetries = 0;
+    m_reconcileTicks = 0;
+    setLoaded(false);
+    const int epoch = m_sourceEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     m_source = url;
     emit sourceChanged();
     if (url.isEmpty()) {
@@ -419,6 +494,7 @@ void AudioEngine::setSource(const QUrl &url)
         QMutexLocker lock(&m_pendingUrlMutex);
         m_pendingUrl = url;
         m_pendingHeaders = m_sourceHeaders;
+        m_pendingEpoch = epoch;
     }
     setMediaStatus(LoadingMedia);
     emit durationChanged();
@@ -444,30 +520,107 @@ void AudioEngine::play()
 {
     if (m_source.isEmpty())
         return;
+    m_wantPlay.store(true, std::memory_order_release);
+    if (loaded()) {
+        startPlayback(false);
+        return;
+    }
+    if (!m_opening.load(std::memory_order_acquire) && !m_openRequest.load(std::memory_order_relaxed))
+        ensureOpen();
+    armReconcile();
+}
 
-    if (m_fadeTargetMilli.load(std::memory_order_relaxed) < 1000)
-        fadeInOnNextAudio(180);
+void AudioEngine::startPlayback(bool flush)
+{
+    if (m_source.isEmpty() || !loaded())
+        return;
     if (m_mediaStatus == EndOfMedia) {
         setMediaStatus(LoadedMedia);
         requestSeek(0);
         m_decodeEof.store(false, std::memory_order_relaxed);
     }
     m_drained.store(false, std::memory_order_relaxed);
-    startSink();
+    if (m_playbackState != PlayingState
+        && m_fadeTargetMilli.load(std::memory_order_relaxed) < 1000
+        && m_pendingFadeInFrames.load(std::memory_order_relaxed) == 0)
+        fadeInOnNextAudio(kResumeFadeMs);
+    startSink(flush);
     setPlaybackState(PlayingState);
+    m_openRetries = 0;
+    m_reconcileTicks = 0;
+    armReconcile();
+}
+
+void AudioEngine::beginLoading()
+{
+    m_wantPlay.store(false, std::memory_order_release);
+    setLoaded(false);
+    m_openRetries = 0;
+    m_reconcileTicks = 0;
+    setMediaStatus(LoadingMedia);
+}
+
+void AudioEngine::ensureOpen()
+{
+    {
+        QMutexLocker lock(&m_pendingUrlMutex);
+        m_pendingUrl = m_source;
+        m_pendingHeaders = m_sourceHeaders;
+        m_pendingEpoch = m_sourceEpoch.load(std::memory_order_acquire);
+    }
+    m_openRequest.store(true, std::memory_order_relaxed);
+}
+
+void AudioEngine::armReconcile()
+{
+    if (m_reconcileTimer && !m_reconcileTimer->isActive())
+        m_reconcileTimer->start();
+}
+
+void AudioEngine::reconcile()
+{
+    if (!m_wantPlay.load(std::memory_order_acquire))
+        return;
+
+    if (!loaded()) {
+        m_reconcileTicks += kReconcileMs;
+        if (m_reconcileTicks > kReconcileLimitMs) {
+            m_wantPlay.store(false, std::memory_order_release);
+            if (m_opening.load(std::memory_order_acquire))
+                m_decoder.abort();
+            emitError(2, tr("音频加载超时"));
+            return;
+        }
+        if (!m_opening.load(std::memory_order_acquire)
+            && !m_openRequest.load(std::memory_order_relaxed) && m_openRetries++ < 3)
+            ensureOpen();
+    } else {
+        m_reconcileTicks = 0;
+        const bool stalled = m_playbackState != PlayingState
+                             || !m_sinkRunning.load(std::memory_order_acquire);
+        if (stalled && m_mediaStatus != EndOfMedia && m_mediaStatus != InvalidMedia)
+            startPlayback(false);
+    }
+    armReconcile();
 }
 
 void AudioEngine::pause()
 {
+    m_wantPlay.store(false, std::memory_order_release);
     if (m_playbackState != PlayingState)
         return;
     if (m_sink)
-        invokeOnOutput([this] { if (m_sink) m_sink->suspend(); });
+        invokeOnOutput([this] {
+            if (m_sink)
+                m_sink->suspend();
+            m_sinkRunning.store(false, std::memory_order_release);
+        });
     setPlaybackState(PausedState);
 }
 
 void AudioEngine::stop()
 {
+    m_wantPlay.store(false, std::memory_order_release);
     clearNextSource();
     m_autoSwitchPending.store(false, std::memory_order_release);
     stopSink();
@@ -504,7 +657,6 @@ void AudioEngine::clearNextSource()
 
 void AudioEngine::setTrackAdvancedCallback(std::function<void()> callback)
 {
-    std::lock_guard<std::mutex> lock(m_callbackMutex);
     m_advanceCallback = std::move(callback);
 }
 
@@ -642,7 +794,6 @@ void AudioEngine::setDspEnabled(bool on)
     if (dspEnabled() == on)
         return;
     m_eq.masterEnabled = on;
-    m_dspEnabled.store(on, std::memory_order_relaxed);
     publishParams(false, true, false, false);
     scheduleSave();
 }
@@ -675,13 +826,16 @@ void AudioEngine::reconfigureOutput()
     {
         QMutexLocker lock(&m_pendingUrlMutex);
         m_pendingUrl = m_source;
+        m_pendingEpoch = m_sourceEpoch.load(std::memory_order_acquire);
     }
     m_positionMs.store(pos, std::memory_order_relaxed);
     m_pendingSeekMs.store(pos, std::memory_order_release);
     m_seekRequest.store(pos, std::memory_order_relaxed);
     m_openRequest.store(true);
-    if (prev == PlayingState)
+    if (prev == PlayingState) {
+        m_wantPlay.store(true, std::memory_order_release);
         startSink();
+    }
     setPlaybackState(prev == PlayingState ? PlayingState
                     : prev == PausedState ? PausedState : StoppedState);
     emit outputFormatChanged();
@@ -762,6 +916,8 @@ void AudioEngine::setPlaybackState(PlaybackState state)
     const bool wasPlaying = (m_playbackState == PlayingState);
     m_playbackState = state;
     m_playingFlag.store(state == PlayingState, std::memory_order_relaxed);
+    traceAudio(QStringLiteral("state=%1 loaded=%2 sink=%3")
+                   .arg(int(state)).arg(loaded()).arg(m_sinkRunning.load()));
     emit playbackStateChanged();
     if (wasPlaying != (state == PlayingState))
         emit playingChanged();
@@ -773,6 +929,14 @@ void AudioEngine::setMediaStatus(MediaStatus status)
         return;
     m_mediaStatus = status;
     emit mediaStatusChanged();
+}
+
+void AudioEngine::setLoaded(bool on)
+{
+    if (m_loaded.exchange(on, std::memory_order_acq_rel) == on)
+        return;
+    traceAudio(QStringLiteral("loaded=%1").arg(on));
+    emit loadedChanged();
 }
 
 void AudioEngine::postToSelf(std::function<void()> fn)
@@ -803,8 +967,10 @@ void AudioEngine::reportSinkError()
     reconfigureOutput();
 }
 
-void AudioEngine::applyMeta(const FfmpegDecoder::Meta &meta)
+void AudioEngine::applyMeta(const FfmpegDecoder::Meta &meta, int epoch)
 {
+    if (epoch != m_sourceEpoch.load(std::memory_order_acquire))
+        return;
     m_meta = meta;
     m_durationMs = meta.durationMs;
     m_rgTrackDb.store(meta.rgTrackDb, std::memory_order_relaxed);
@@ -817,11 +983,20 @@ void AudioEngine::applyMeta(const FfmpegDecoder::Meta &meta)
     emit durationChanged();
     emit metaDataChanged();
     setMediaStatus(LoadedMedia);
+    setLoaded(true);
+    m_openRetries = 0;
+    if (m_wantPlay.load(std::memory_order_acquire))
+        startPlayback(true);
 }
 
 void AudioEngine::pollState()
 {
     reportSinkError();
+
+    if (m_advancePending.exchange(false, std::memory_order_acq_rel)) {
+        if (m_advanceCallback)
+            m_advanceCallback();
+    }
 
     if (m_drained.exchange(false, std::memory_order_relaxed)) {
 
@@ -844,16 +1019,15 @@ void AudioEngine::pollState()
 
 void AudioEngine::applyPendingParams()
 {
-
     if (!m_paramsPending.load(std::memory_order_acquire))
         return;
 
-    EqParams p;
-    {
-        QMutexLocker lock(&m_paramMutex);
-        m_paramsPending.store(false, std::memory_order_release);
-        p = m_eqSnapshot;
-    }
+    // 音频线程不阻塞：抢不到锁就沿用上一组参数
+    if (!m_paramMutex.tryLock())
+        return;
+    m_paramsPending.store(false, std::memory_order_release);
+    const EqParams p = m_eqSnapshot;
+    m_paramMutex.unlock();
 
     const double threshold = qBound(-24.0, p.limiterThresholdDb, 0.0);
     m_dsp.setEqEnabled(p.enabled);
@@ -877,6 +1051,7 @@ void AudioEngine::applyPendingParams()
 
 qint64 AudioEngine::render(char *data, qint64 maxlen)
 {
+    markAudioThread();
     const int channels = qMax(1, m_outChannels.load(std::memory_order_relaxed));
     const int rate = qMax(8000, m_outSampleRate.load(std::memory_order_relaxed));
     const QAudioFormat::SampleFormat sampleFormat = m_format.sampleFormat();
@@ -890,6 +1065,11 @@ qint64 AudioEngine::render(char *data, qint64 maxlen)
         return 0;
     if (frames > kMaxChunkFrames)
         frames = kMaxChunkFrames;
+
+    if (!m_loaded.load(std::memory_order_acquire)) {
+        std::memset(data, 0, size_t(frames) * size_t(frameBytes));
+        return qint64(frames) * frameBytes;
+    }
 
     const int gen = m_ringGen.load(std::memory_order_acquire);
     if (gen != m_localGen) {
@@ -1006,29 +1186,10 @@ qint64 AudioEngine::render(char *data, qint64 maxlen)
             && m_decodeEof.load(std::memory_order_relaxed)
             && m_playingFlag.load(std::memory_order_relaxed)
             && !m_autoSwitchPending.load(std::memory_order_acquire)) {
-            if (m_nextReady.exchange(false, std::memory_order_acq_rel)) {
-                QUrl nextUrl;
-                QVariantMap nextHeaders;
-                {
-                    QMutexLocker lock(&m_pendingUrlMutex);
-                    nextUrl = m_nextUrl;
-                    nextHeaders = m_nextHeaders;
-                    m_nextUrl.clear();
-                    m_nextHeaders.clear();
-                    m_pendingUrl = nextUrl;
-                    m_pendingHeaders = nextHeaders;
-                }
-                if (nextUrl.isEmpty()) {
-                    m_drained.store(true, std::memory_order_relaxed);
-                } else {
-                    m_pendingSeekMs.store(0, std::memory_order_release);
-                    m_autoSwitchPending.store(true, std::memory_order_release);
-                    m_openRequest.store(true, std::memory_order_relaxed);
-                    m_drained.store(false, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(m_callbackMutex);
-                    if (m_advanceCallback)
-                        m_advanceCallback();
-                }
+            if (m_nextReady.load(std::memory_order_acquire)) {
+                // 实时线程只置位：QUrl/QVariantMap 的搬运交给解码线程
+                m_switchRequested.store(true, std::memory_order_release);
+                m_autoSwitchPending.store(true, std::memory_order_release);
             } else {
                 m_drained.store(true, std::memory_order_relaxed);
             }
@@ -1051,6 +1212,7 @@ void AudioEngine::beginGeneration(qint64 baseMs)
 {
     const int next = m_ringGen.load(std::memory_order_relaxed) + 1;
 
+    // clear() 只把 head 推到 tail，游标保持单调，因此这里与进行中的 read() 并发也是安全的
     m_rings[next & 1].clear();
     m_ringBaseMs.store(double(baseMs), std::memory_order_relaxed);
     m_ringGen.store(next, std::memory_order_release);
@@ -1077,24 +1239,58 @@ void AudioEngine::stopThread()
 
 void AudioEngine::decodeLoop()
 {
+    markDecodeThread();
     std::vector<float> buffer(size_t(kMaxChunkFrames) * 2);
 
     while (!m_quit.load(std::memory_order_relaxed)) {
 
         if (m_audioFrozen.load(std::memory_order_acquire)) {
-            m_decodeParked.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(m_parkMutex);
+                m_decodeParked.store(true, std::memory_order_release);
+            }
+            m_parkCv.notify_all();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             continue;
         }
         m_decodeParked.store(false, std::memory_order_release);
 
-        if (m_openRequest.exchange(false, std::memory_order_relaxed)) {
+        if (m_switchRequested.exchange(false, std::memory_order_acq_rel)) {
             QUrl url;
             QVariantMap headers;
             {
                 QMutexLocker lock(&m_pendingUrlMutex);
+                url = m_nextUrl;
+                headers = m_nextHeaders;
+                m_nextUrl.clear();
+                m_nextHeaders.clear();
+                m_pendingUrl = url;
+                m_pendingHeaders = headers;
+                m_pendingEpoch = m_sourceEpoch.load(std::memory_order_acquire);
+            }
+            m_nextReady.store(false, std::memory_order_release);
+            if (url.isEmpty()) {
+                m_autoSwitchPending.store(false, std::memory_order_release);
+                m_drained.store(true, std::memory_order_relaxed);
+            } else {
+                m_pendingSeekMs.store(0, std::memory_order_release);
+                m_openRequest.store(true, std::memory_order_relaxed);
+                m_drained.store(false, std::memory_order_relaxed);
+                m_advancePending.store(true, std::memory_order_release);
+            }
+            continue;
+        }
+
+        if (m_openRequest.exchange(false, std::memory_order_relaxed)) {
+            QMetaObject::invokeMethod(this, [this] { setLoaded(false); }, Qt::QueuedConnection);
+            QUrl url;
+            QVariantMap headers;
+            int epoch = 0;
+            {
+                QMutexLocker lock(&m_pendingUrlMutex);
                 url = m_pendingUrl;
                 headers = m_pendingHeaders;
+                epoch = m_pendingEpoch;
             }
             const int channels = qMax(1, m_outChannels.load(std::memory_order_relaxed));
             const int rate = qMax(8000, m_outSampleRate.load(std::memory_order_relaxed));
@@ -1106,16 +1302,26 @@ void AudioEngine::decodeLoop()
             QByteArray headerText;
             for (auto it = headers.cbegin(); it != headers.cend(); ++it)
                 headerText += it.key().toUtf8() + ": " + it.value().toString().toUtf8() + "\r\n";
+            m_opening.store(true, std::memory_order_release);
+            m_decoder.clearAbort();
             const bool ok = !url.isEmpty()
                             && m_decoder.open(toSourceUrl(url), &error, headerText);
+            m_opening.store(false, std::memory_order_release);
             const bool autoSwitch = m_autoSwitchPending.exchange(false, std::memory_order_acq_rel);
+            if (!ok && m_audioFrozen.load(std::memory_order_acquire)) {
+                // 这次失败是重建输出时的打断造成的，解冻后重试，不要当成播放错误
+                m_openRequest.store(true, std::memory_order_relaxed);
+                continue;
+            }
             if (!ok) {
                 m_decodeActive.store(false, std::memory_order_relaxed);
                 if (autoSwitch)
                     m_drained.store(true, std::memory_order_relaxed);
                 const QString message = error.isEmpty() ? tr("无法打开音频源") : error;
-                QMetaObject::invokeMethod(this, [this, message] { emitError(1, message); },
-                                          Qt::QueuedConnection);
+                QMetaObject::invokeMethod(this, [this, message, epoch] {
+                    if (epoch == m_sourceEpoch.load(std::memory_order_acquire))
+                        emitError(1, message);
+                }, Qt::QueuedConnection);
                 continue;
             }
 
@@ -1127,7 +1333,8 @@ void AudioEngine::decodeLoop()
             m_decodeEof.store(false, std::memory_order_relaxed);
             m_drained.store(false, std::memory_order_relaxed);
             m_decodeActive.store(true, std::memory_order_relaxed);
-            QMetaObject::invokeMethod(this, [this, meta] { applyMeta(meta); }, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(this, [this, meta, epoch] { applyMeta(meta, epoch); },
+                                      Qt::QueuedConnection);
             continue;
         }
 
@@ -1174,6 +1381,15 @@ void AudioEngine::decodeLoop()
                 m_decodeEof.store(false, std::memory_order_relaxed);
                 m_drained.store(false, std::memory_order_relaxed);
             }
+        } else if (read < 0) {
+            m_decodeEof.store(true, std::memory_order_relaxed);
+            m_decodeActive.store(false, std::memory_order_relaxed);
+            const int epoch = m_sourceEpoch.load(std::memory_order_acquire);
+            QMetaObject::invokeMethod(this, [this, epoch] {
+                if (epoch == m_sourceEpoch.load(std::memory_order_acquire))
+                    emitError(2, tr("音频解码中断"));
+            }, Qt::QueuedConnection);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         } else if (m_decoder.isOpen()) {
             m_decodeEof.store(true, std::memory_order_relaxed);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1383,14 +1599,17 @@ qreal AudioEngine::effectiveGainDb() const
     return m_eq.preampDb + rg - headroom;
 }
 
+void AudioEngine::markParamsPending()
+{
+    QMutexLocker lock(&m_paramMutex);
+    m_eqSnapshot = m_eq;
+    m_paramsPending.store(true, std::memory_order_release);
+}
+
 void AudioEngine::publishParams(bool eqChangedFlag, bool dspChangedFlag, bool rgChangedFlag,
                                 bool limiterChangedFlag)
 {
-    {
-        QMutexLocker lock(&m_paramMutex);
-        m_eqSnapshot = m_eq;
-        m_paramsPending.store(true, std::memory_order_release);
-    }
+    markParamsPending();
     if (eqChangedFlag)
         emit eqChanged();
     if (dspChangedFlag)
@@ -1430,45 +1649,37 @@ std::shared_ptr<AudioSpectrumSinkHandle> AudioEngine::acquireSpectrumHandle()
 
 void AudioEngine::loadSettings()
 {
-    QSettings settings;
-    settings.beginGroup(QStringLiteral("AudioDsp"));
-
-    m_eq.enabled = settings.value(QStringLiteral("eqEnabled"), false).toBool();
+    m_eq.enabled = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("eqEnabled"), false).toBool();
     const QJsonArray gains = QJsonDocument::fromJson(
-                                 settings.value(QStringLiteral("eqGains")).toByteArray())
+                                 AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("eqGains")).toByteArray())
                                  .array();
     for (int i = 0; i < AudioDsp::kBandCount && i < gains.size(); ++i)
         m_eq.gains[i] = qBound(-24.0, gains.at(i).toDouble(), 24.0);
-    m_eq.q = qBound(0.2, settings.value(QStringLiteral("eqQ"), 1.41).toDouble(), 8.0);
-    m_eq.preampDb = qBound(-24.0, settings.value(QStringLiteral("preampDb"), 0.0).toDouble(), 24.0);
-    m_eq.autoHeadroom = settings.value(QStringLiteral("autoHeadroom"), true).toBool();
-    m_eq.balance = qBound(-1.0, settings.value(QStringLiteral("balance"), 0.0).toDouble(), 1.0);
-    m_eq.stereoWidth = qBound(0.0, settings.value(QStringLiteral("stereoWidth"), 1.0).toDouble(), 2.0);
-    m_eq.mono = settings.value(QStringLiteral("mono"), false).toBool();
-    m_eq.swapChannels = settings.value(QStringLiteral("swapChannels"), false).toBool();
-    m_eq.channelGain[0] = qBound(-24.0, settings.value(QStringLiteral("gainLeft"), 0.0).toDouble(), 24.0);
-    m_eq.channelGain[1] = qBound(-24.0, settings.value(QStringLiteral("gainRight"), 0.0).toDouble(), 24.0);
-    m_eq.rgMode = qBound(0, settings.value(QStringLiteral("rgMode"), 0).toInt(), 2);
-    m_eq.rgPreampDb = qBound(-24.0, settings.value(QStringLiteral("rgPreamp"), 0.0).toDouble(), 24.0);
-    m_eq.rgPreventClip = settings.value(QStringLiteral("rgPreventClip"), true).toBool();
-    m_eq.limiter = settings.value(QStringLiteral("limiter"), false).toBool();
-    m_eq.limiterThresholdDb = qBound(-24.0, settings.value(QStringLiteral("limiterDb"), -0.5).toDouble(), 0.0);
-    m_pitchSemitones = qBound(-12.0, settings.value(QStringLiteral("pitchSemitones"), 0.0).toDouble(), 12.0);
+    m_eq.q = qBound(0.2, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("eqQ"), 1.41).toDouble(), 8.0);
+    m_eq.preampDb = qBound(-24.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("preampDb"), 0.0).toDouble(), 24.0);
+    m_eq.autoHeadroom = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("autoHeadroom"), true).toBool();
+    m_eq.balance = qBound(-1.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("balance"), 0.0).toDouble(), 1.0);
+    m_eq.stereoWidth = qBound(0.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("stereoWidth"), 1.0).toDouble(), 2.0);
+    m_eq.mono = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("mono"), false).toBool();
+    m_eq.swapChannels = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("swapChannels"), false).toBool();
+    m_eq.channelGain[0] = qBound(-24.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("gainLeft"), 0.0).toDouble(), 24.0);
+    m_eq.channelGain[1] = qBound(-24.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("gainRight"), 0.0).toDouble(), 24.0);
+    m_eq.rgMode = qBound(0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("rgMode"), 0).toInt(), 2);
+    m_eq.rgPreampDb = qBound(-24.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("rgPreamp"), 0.0).toDouble(), 24.0);
+    m_eq.rgPreventClip = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("rgPreventClip"), true).toBool();
+    m_eq.limiter = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("limiter"), false).toBool();
+    m_eq.limiterThresholdDb = qBound(-24.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("limiterDb"), -0.5).toDouble(), 0.0);
+    m_pitchSemitones = qBound(-12.0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("pitchSemitones"), 0.0).toDouble(), 12.0);
     m_pitchMilli.store(int(std::lround(std::pow(2.0, double(m_pitchSemitones) / 12.0) * 1000.0)),
                        std::memory_order_relaxed);
-    m_eq.masterEnabled = settings.value(QStringLiteral("dspEnabled"), true).toBool();
-    m_dspEnabled.store(m_eq.masterEnabled, std::memory_order_relaxed);
-    m_requestedRate = qBound(0, settings.value(QStringLiteral("outputSampleRate"), 0).toInt(), 384000);
+    m_eq.masterEnabled = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("dspEnabled"), true).toBool();
+    m_requestedRate = qBound(0, AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("outputSampleRate"), 0).toInt(), 384000);
     {
-        const int saved = settings.value(QStringLiteral("outputBufferMs"), 0).toInt();
+        const int saved = AppSettings::value(QStringLiteral("AudioDsp"), QStringLiteral("outputBufferMs"), 0).toInt();
         m_bufferMs = saved <= 0 ? kBufferMsDefault : qBound(kBufferMsMin, saved, kBufferMsMax);
     }
 
-    settings.endGroup();
-
-    settings.beginGroup(QStringLiteral("AudioOutput"));
-    m_deviceId = settings.value(QStringLiteral("deviceId")).toString();
-    settings.endGroup();
+    m_deviceId = AppSettings::value(QStringLiteral("AudioOutput"), QStringLiteral("deviceId")).toString();
 }
 
 void AudioEngine::scheduleSave()
@@ -1483,32 +1694,28 @@ void AudioEngine::saveSettings()
     for (int i = 0; i < AudioDsp::kBandCount; ++i)
         gains.append(m_eq.gains[i]);
 
-    QSettings settings;
-    settings.beginGroup(QStringLiteral("AudioDsp"));
-    settings.setValue(QStringLiteral("eqEnabled"), m_eq.enabled);
-    settings.setValue(QStringLiteral("eqGains"),
-                      QJsonDocument(gains).toJson(QJsonDocument::Compact));
-    settings.setValue(QStringLiteral("eqQ"), m_eq.q);
-    settings.setValue(QStringLiteral("preampDb"), m_eq.preampDb);
-    settings.setValue(QStringLiteral("autoHeadroom"), m_eq.autoHeadroom);
-    settings.setValue(QStringLiteral("balance"), m_eq.balance);
-    settings.setValue(QStringLiteral("stereoWidth"), m_eq.stereoWidth);
-    settings.setValue(QStringLiteral("mono"), m_eq.mono);
-    settings.setValue(QStringLiteral("swapChannels"), m_eq.swapChannels);
-    settings.setValue(QStringLiteral("gainLeft"), m_eq.channelGain[0]);
-    settings.setValue(QStringLiteral("gainRight"), m_eq.channelGain[1]);
-    settings.setValue(QStringLiteral("rgMode"), m_eq.rgMode);
-    settings.setValue(QStringLiteral("rgPreamp"), m_eq.rgPreampDb);
-    settings.setValue(QStringLiteral("rgPreventClip"), m_eq.rgPreventClip);
-    settings.setValue(QStringLiteral("limiter"), m_eq.limiter);
-    settings.setValue(QStringLiteral("limiterDb"), m_eq.limiterThresholdDb);
-    settings.setValue(QStringLiteral("dspEnabled"), dspEnabled());
-    settings.setValue(QStringLiteral("outputSampleRate"), m_requestedRate);
-    settings.setValue(QStringLiteral("outputBufferMs"), m_bufferMs);
-    settings.setValue(QStringLiteral("pitchSemitones"), m_pitchSemitones);
-    settings.endGroup();
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("eqEnabled"), m_eq.enabled);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("eqGains"),
+                          QJsonDocument(gains).toJson(QJsonDocument::Compact));
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("eqQ"), m_eq.q);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("preampDb"), m_eq.preampDb);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("autoHeadroom"), m_eq.autoHeadroom);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("balance"), m_eq.balance);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("stereoWidth"), m_eq.stereoWidth);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("mono"), m_eq.mono);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("swapChannels"), m_eq.swapChannels);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("gainLeft"), m_eq.channelGain[0]);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("gainRight"), m_eq.channelGain[1]);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("rgMode"), m_eq.rgMode);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("rgPreamp"), m_eq.rgPreampDb);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("rgPreventClip"), m_eq.rgPreventClip);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("limiter"), m_eq.limiter);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("limiterDb"), m_eq.limiterThresholdDb);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("dspEnabled"), dspEnabled());
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("outputSampleRate"), m_requestedRate);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("outputBufferMs"), m_bufferMs);
+    AppSettings::setValue(QStringLiteral("AudioDsp"), QStringLiteral("pitchSemitones"), m_pitchSemitones);
+    AppSettings::setValue(QStringLiteral("AudioOutput"), QStringLiteral("deviceId"), m_deviceId);
 
-    settings.beginGroup(QStringLiteral("AudioOutput"));
-    settings.setValue(QStringLiteral("deviceId"), m_deviceId);
-    settings.endGroup();
+    AppSettings::sync();
 }

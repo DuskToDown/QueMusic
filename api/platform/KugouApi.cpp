@@ -17,6 +17,8 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QCryptographicHash>
+#include <cryptopp/integer.h>
+#include <cryptopp/nbtheory.h>
 #include <QJsonValue>
 #include <QRandomGenerator>
 #include <QStringList>
@@ -242,7 +244,10 @@ public:
             out.prepend(QString::number(rem).rightJustified(9, QLatin1Char('0')));
         }
         QString s = out;
-        s.remove(QRegularExpression("^0+(?=\\d)"));
+        int first = 0;
+        while (first + 1 < s.size() && s.at(first) == QLatin1Char('0'))
+            ++first;
+        s.remove(0, first);
         return s.isEmpty() ? "0" : s;
     }
 
@@ -297,20 +302,27 @@ QByteArray md5Hex(const QByteArray &data)
     return QCryptographicHash::hash(data, QCryptographicHash::Md5).toHex();
 }
 
-QByteArray kugouSignature(const QByteArray &salt, const QStringList &keyValues)
+constexpr auto kSaltWeb = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt";
+constexpr auto kSaltAndroid = "OIlwieks28dk2k092lksi2UIkp";
+constexpr auto kSaltLite = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";
+
+QByteArray kugouSignature(const QByteArray &salt, const QStringList &keyValues,
+                          const QByteArray &body = {})
 {
     QStringList sorted = keyValues;
     sorted.sort();
-    return md5Hex(salt + sorted.join(QString()).toUtf8() + salt);
+    return md5Hex(salt + sorted.join(QString()).toUtf8() + body + salt);
 }
 
-QByteArray liteAndroidSignature(const QVariantMap &params)
+QUrl withQuery(const QString &base, const QVariantMap &params)
 {
-    QStringList keyValues;
-    keyValues.reserve(params.size());
-    for (auto it = params.cbegin(); it != params.cend(); ++it)
-        keyValues << (it.key() + QLatin1Char('=') + it.value().toString());
-    return kugouSignature("LnT6xpN3khm36zse0QzvmgTZ3waWdRSA", keyValues);
+    QUrlQuery query;
+    const QStringList keys = params.keys();
+    for (const QString &key : keys)
+        query.addQueryItem(key, params.value(key).toString());
+    QUrl url(base);
+    url.setQuery(query);
+    return url;
 }
 
 QString liteSignKey(const QString &hash, const QString &appid, const QString &mid,
@@ -322,22 +334,14 @@ QString liteSignKey(const QString &hash, const QString &appid, const QString &mi
 }
 }
 
-QByteArray KugouApi::kugouWebSignature(const QJsonObject &params)
-{
-    QStringList keyValues;
-    keyValues.reserve(params.size());
-    for (const QString &key : params.keys())
-        keyValues << (key + QLatin1Char('=') + QJsonValue(params.value(key)).toVariant().toString());
-    return kugouSignature("NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt", keyValues);
-}
-
-QByteArray KugouApi::kugouAndroidSignature(const QVariantMap &params)
+QByteArray KugouApi::signature(const QVariantMap &params, const QByteArray &salt,
+                               const QByteArray &body)
 {
     QStringList keyValues;
     keyValues.reserve(params.size());
     for (auto it = params.cbegin(); it != params.cend(); ++it)
         keyValues << (it.key() + QLatin1Char('=') + it.value().toString());
-    return kugouSignature("OIlwieks28dk2k092lksi2UIkp", keyValues);
+    return kugouSignature(salt, keyValues, body);
 }
 
 QString KugouApi::randomGuid()
@@ -376,6 +380,8 @@ void KugouApi::applyCredentials(const SourceCredentials &credentials)
     m_credentials = credentials;
     setQuality(credentials.quality);
     setDeviceInfo(credentials.deviceMid, credentials.deviceDfid);
+    if (m_mid.isEmpty())
+        m_mid = kugouMidFromGuid(randomGuid());
     setCookie(credentials.cookie);
 }
 
@@ -399,7 +405,7 @@ void KugouApi::onComments(const QString &hash, int page, int pageSize)
         p.insert("appid", "1005");
         p.insert("clientver", "20489");
         p.insert("clienttime", QString::number(QDateTime::currentSecsSinceEpoch()));
-        p.insert("signature", QString::fromLatin1(kugouAndroidSignature(p)));
+        p.insert("signature", QString::fromLatin1(signature(p, kSaltAndroid)));
 
         QUrlQuery query;
         for (auto it = p.cbegin(); it != p.cend(); ++it)
@@ -463,10 +469,10 @@ void KugouApi::get(const QString &url, const Callback &cb)
                  });
 }
 
-void KugouApi::getLite(const QString &url, const Callback &cb)
+void KugouApi::getLite(const QString &url, const Callback &cb, const QByteArray &router)
 {
     const QByteArray clienttime = QByteArray::number(QDateTime::currentSecsSinceEpoch());
-    const QList<QPair<QByteArray, QByteArray>> headers{
+    QList<QPair<QByteArray, QByteArray>> headers{
         { QByteArrayLiteral("dfid"), m_dfid.toUtf8() },
         { QByteArrayLiteral("clienttime"), clienttime },
         { QByteArrayLiteral("mid"), m_mid.toUtf8() },
@@ -475,6 +481,8 @@ void KugouApi::getLite(const QString &url, const Callback &cb)
         { QByteArrayLiteral("kg-rec"), QByteArrayLiteral("1") },
         { QByteArrayLiteral("kg-rf"), QByteArrayLiteral("B9EDA08A64250DEFFBCADDEE00F8F25F") },
     };
+    if (!router.isEmpty())
+        headers.append({ QByteArrayLiteral("x-router"), router });
     ApiHttp::get(m_nam, this, QUrl(url), kAndroidUa, "https://www.kugou.com/",
                  m_cookie.toUtf8(),
                  [cb](const QByteArray &body, QNetworkReply::NetworkError error) {
@@ -619,6 +627,123 @@ void KugouApi::onSearchSongs(const QString &keyword, int type, int page, int pag
 void KugouApi::onSearchLyrics(const QString &keyword, int page, int pageSize)
 {
     performSearch(keyword, 0, page, qMax(pageSize, 1), ApiAction::SearchLyrics);
+}
+
+void KugouApi::onSearchMvs(const QString &keyword, int page, int pageSize,
+                           const QString &action)
+{
+    QUrl url(QStringLiteral("https://mobileservice.kugou.com/api/v3/search/mv"));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("keyword"), keyword);
+    query.addQueryItem(QStringLiteral("page"), QString::number(qMax(1, page)));
+    query.addQueryItem(QStringLiteral("pagesize"), QString::number(qBound(1, pageSize, 50)));
+    url.setQuery(query);
+
+    get(url.toString(), [this, action](const QJsonObject &json) {
+        QVariantList info;
+        const QJsonArray arr = json.value(QStringLiteral("data")).toObject()
+                                   .value(QStringLiteral("info")).toArray();
+        for (const QJsonValue &value : arr) {
+            const QJsonObject mv = value.toObject();
+            const QString hash = mv.value(QStringLiteral("hash")).toString();
+            if (hash.isEmpty())
+                continue;
+            QString cover = ApiCommon::httpsUrl(mv.value(QStringLiteral("imgurl")).toString());
+            cover.replace(QLatin1String("{size}"), QStringLiteral("480"));
+            QVariantMap item = ApiCommon::song(
+                mv.value(QStringLiteral("filename")).toString(),
+                mv.value(QStringLiteral("singername")).toString(), cover, hash,
+                mv.value(QStringLiteral("duration")).toInt(),
+                mv.value(QStringLiteral("album_name")).toString(), QString(), QString(),
+                ApiCommon::kPaytypeFree,
+                mv.value(QStringLiteral("historyheat")).toVariant().toLongLong());
+            info << item;
+        }
+        emit resultReady(action, ApiCommon::listResult(info), Source);
+    });
+}
+
+void KugouApi::onMvInfo(const QString &hash)
+{
+    if (hash.isEmpty()) {
+        emit resultReady(ApiAction::MvInfo,
+                         QVariantMap{{"hash", hash}, {"error", -1}, {"message", "empty mv hash"}},
+                         Source);
+        return;
+    }
+
+    if (m_mid.isEmpty())
+        m_mid = kugouMidFromGuid(randomGuid());
+    if (m_dfid.isEmpty())
+        m_dfid = QStringLiteral("-");
+
+    QVariantMap params;
+    params.insert(QStringLiteral("backupdomain"), QStringLiteral("1"));
+    params.insert(QStringLiteral("cmd"), QStringLiteral("123"));
+    params.insert(QStringLiteral("ext"), QStringLiteral("mp4"));
+    params.insert(QStringLiteral("ismp3"), QStringLiteral("0"));
+    params.insert(QStringLiteral("hash"), hash);
+    params.insert(QStringLiteral("pid"), QStringLiteral("1"));
+    params.insert(QStringLiteral("type"), QStringLiteral("1"));
+    params.insert(QStringLiteral("appid"), QStringLiteral("1005"));
+    params.insert(QStringLiteral("clientver"), QStringLiteral("20489"));
+    params.insert(QStringLiteral("clienttime"),
+                  QString::number(QDateTime::currentSecsSinceEpoch()));
+    params.insert(QStringLiteral("mid"), m_mid);
+    params.insert(QStringLiteral("dfid"), m_dfid);
+    params.insert(QStringLiteral("uuid"), QStringLiteral("-"));
+    // key = md5(hash + salt + appid + mid + userid)
+    params.insert(QStringLiteral("key"),
+                  QString::fromLatin1(
+                      md5Hex((hash + QStringLiteral("57ae12eb6890223e355ccfcb74edf70d")
+                              + QStringLiteral("1005") + m_mid + QStringLiteral("0"))
+                                 .toUtf8())));
+    params.insert(QStringLiteral("signature"),
+                  QString::fromLatin1(signature(params, kSaltAndroid)));
+
+    QUrlQuery query;
+    for (auto it = params.cbegin(); it != params.cend(); ++it)
+        query.addQueryItem(it.key(), it.value().toString());
+    QUrl url(QStringLiteral("https://gateway.kugou.com/v2/interface/index"));
+    url.setQuery(query);
+
+    getLite(url.toString(),
+            [this, hash](const QJsonObject &json) {
+                const auto firstUrl = [](const QJsonArray &list) {
+                    for (const QJsonValue &value : list) {
+                        const QString text = value.toString();
+                        if (!text.isEmpty())
+                            return text;
+                    }
+                    return QString();
+                };
+                QString videoUrl;
+                const QJsonObject data = json.value(QStringLiteral("data")).toObject();
+                const QJsonObject entry = data.value(hash).toObject();
+                if (!entry.isEmpty()) {
+                    videoUrl = entry.value(QStringLiteral("downurl")).toString();
+                    if (videoUrl.isEmpty())
+                        videoUrl = firstUrl(entry.value(QStringLiteral("backupdownurl")).toArray());
+                }
+                if (videoUrl.isEmpty())
+                    videoUrl = json.value(QStringLiteral("url")).toString();
+                if (videoUrl.isEmpty())
+                    videoUrl = firstUrl(json.value(QStringLiteral("url")).toArray());
+                if (videoUrl.isEmpty())
+                    videoUrl = firstUrl(json.value(QStringLiteral("backupurl")).toArray());
+
+                QVariantMap result{{"hash", hash}};
+                if (videoUrl.isEmpty()) {
+                    result.insert(QStringLiteral("error"), json.value(QStringLiteral("error")));
+                    result.insert(QStringLiteral("message"),
+                                  QStringLiteral("酷狗没有返回 MV 视频地址"));
+                } else {
+                    // 酷狗 CDN 只有 http
+                    result.insert(QStringLiteral("url"), videoUrl);
+                }
+                emit resultReady(ApiAction::MvInfo, result, Source);
+            },
+            QByteArrayLiteral("trackermv.kugou.com"));
 }
 
 void KugouApi::performSearch(const QString &keyword, int type, int page, int pageSize,
@@ -811,6 +936,10 @@ void KugouApi::onMusicPlaylists(const QString &tagid, int page, int pageSize)
 
 void KugouApi::onPlaylistSongs(const QString &listid, int page, int pageSize)
 {
+    if (listid.startsWith(QLatin1String("collection_"))) {
+        requestCollectionTracks(listid, page, pageSize, ApiAction::PlaylistSongs);
+        return;
+    }
     QUrl url("http://mobilecdnbj.kugou.com/api/v3/special/song");
     QUrlQuery q;
     q.addQueryItem("plat", "0");
@@ -836,6 +965,215 @@ void KugouApi::onPlaylistSongs(const QString &listid, int page, int pageSize)
         emit resultReady(ApiAction::PlaylistSongs,
                          ApiCommon::listResult(info), Source);
     });
+}
+
+void KugouApi::requestUserLists(const std::function<void(const QJsonArray &)> &done)
+{
+    const QString token = cookieValue({"token", "t"});
+    const QString userid = cookieValue({"userid", "user_id", "KugooID"});
+    if (token.isEmpty() || userid.isEmpty()) {
+        done({});
+        return;
+    }
+
+    // 本机登录走概念版（appid 3116），token 只对概念版网关有效
+    QVariantMap params = liteBaseParams();
+    params.insert("plat", 1);
+    const QString body = QStringLiteral("{\"userid\":\"%1\",\"token\":\"%2\",\"total_ver\":979,"
+                                        "\"type\":2,\"page\":1,\"pagesize\":50}")
+                             .arg(userid, token);
+
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltLite, body.toUtf8())));
+
+    const QUrl url = withQuery("https://gateway.kugou.com/v7/get_all_list", params);
+
+    ApiHttp::request(m_nam, this, url, kUa, "https://www.kugou.com/", m_cookie.toUtf8(),
+                     QNetworkAccessManager::PostOperation, body.toUtf8(),
+                     [this, done](const QByteArray &raw, QNetworkReply::NetworkError) {
+                         const QJsonObject json = QJsonDocument::fromJson(raw).object();
+                         const int code = json.value("error_code").toInt();
+                         if (json.value("status").toInt() != 1 || code != 0) {
+                             if (code == 20017)
+                                 emit resultReady(ApiAction::UserPlaylists,
+                                                  QVariantMap{{"error", code},
+                                                              {"message", QStringLiteral("酷狗登录已过期，请重新扫码登录")}},
+                                                  Source);
+                             done({});
+                             return;
+                         }
+                         done(json.value("data").toObject().value("info").toArray());
+                     },
+                     {{"dfid", m_dfid.toUtf8()},
+                      {"mid", m_mid.toUtf8()},
+                      {"clienttime", params.value("clienttime").toString().toUtf8()},
+                      {"kg-thash", "5d816a0"},
+                      {"x-router", "cloudlist.service.kugou.com"}});
+}
+
+void KugouApi::requestCollectionTracks(const QString &gid, int page, int pageSize,
+                                       const QString &action)
+{
+    QVariantMap params{{"appid", 1005}, {"clientver", 20489},
+                       {"clienttime", QDateTime::currentSecsSinceEpoch()},
+                       {"mid", m_mid.isEmpty() ? kugouMidFromGuid(randomGuid()) : m_mid},
+                       {"uuid", "-"}, {"dfid", m_dfid}};
+    params.insert("area_code", 1);
+    params.insert("begin_idx", (qMax(page, 1) - 1) * qMax(pageSize, 1));
+    params.insert("plat", 1);
+    params.insert("type", 1);
+    params.insert("mode", 1);
+    params.insert("personal_switch", 1);
+    params.insert("extend_fields", QStringLiteral("abtags,hot_cmt,popularization"));
+    params.insert("pagesize", qMax(pageSize, 1));
+    params.insert("global_collection_id", gid);
+
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltAndroid)));
+
+    const QUrl url = withQuery("https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt",
+                               params);
+
+    get(url.toString(), [this, action](const QJsonObject &json) {
+        const QJsonObject data = json.value("data").toObject();
+        QJsonArray items = data.value("songs").toArray();
+        if (items.isEmpty())
+            items = data.value("info").toArray();
+
+        QVariantList info;
+        info.reserve(items.size());
+        for (const QJsonValue &v : items) {
+            QJsonObject song = v.toObject();
+            QString title = song.value("name").toString();
+            QString artist;
+            const int sep = title.indexOf(QStringLiteral(" - "));
+            if (sep > 0) {
+                artist = title.left(sep);
+                title = title.mid(sep + 3);
+            }
+            if (song.value("duration").toInt() == 0 && song.contains("timelen"))
+                song.insert("duration", song.value("timelen").toInt() / 1000);
+            info << makeSong(song, title, artist,
+                             song.value("trans_param").toObject()
+                                 .value("union_cover").toString());
+        }
+        emit resultReady(action, ApiCommon::listResult(info), Source);
+    });
+}
+
+void KugouApi::onUserPlaylists(int page, int pageSize)
+{
+    Q_UNUSED(page) Q_UNUSED(pageSize)
+    requestUserLists([this](const QJsonArray &lists) {
+        QVariantList info;
+        info.reserve(lists.size());
+        for (const QJsonValue &value : lists) {
+            const QJsonObject list = value.toObject();
+            info << ApiCommon::song(list.value("name").toString(),
+                                    list.value("list_create_username").toString(),
+                                    list.value("pic").toString(),
+                                    list.value("global_collection_id").toString(),
+                                    list.value("count").toInt());
+        }
+        emit resultReady(ApiAction::UserPlaylists, ApiCommon::listResult(info), Source);
+    });
+}
+
+void KugouApi::onUserFavoriteSongs(int page, int pageSize)
+{
+    requestUserLists([this, page, pageSize](const QJsonArray &lists) {
+        for (const QJsonValue &value : lists) {
+            const QJsonObject list = value.toObject();
+            const QString name = list.value("name").toString();
+            if (!name.contains(QStringLiteral("我喜欢")))
+                continue;
+            requestCollectionTracks(list.value("global_collection_id").toString(),
+                                    page, pageSize, ApiAction::UserFavoriteSongs);
+            return;
+        }
+        emit resultReady(ApiAction::UserFavoriteSongs, ApiCommon::listResult({}), Source);
+    });
+}
+
+QString KugouApi::rsaEncryptPayload(const QString &payload) const
+{
+    // 酷狗客户端用裸 RSA（右补零到模长），不是 PKCS#1 填充
+    static const CryptoPP::Integer modulus(
+        "0x00c40a2d0da76511f3bb1cc2bbd3afbd8bea83b4d6b05b6c13eb8920c53f1af7"
+        "679b32ba0d0edb843240ef1b836efed3ee240734c14c1399fd6594d16af22f52"
+        "525d14d72e0155c6dcc8638d4f7bb94f3a0b1f4c29f991972f2a160a25eb0a"
+        "9e724336be7f69bbd319ffab1c6dd8470b021dc434f3faba89f4a2a01b33bdbdd08b");
+    static const CryptoPP::Integer exponent(static_cast<unsigned int>(65537));
+
+    QByteArray padded(128, '\0');
+    const QByteArray raw = payload.toUtf8();
+    std::memcpy(padded.data(), raw.constData(), size_t(qMin<qsizetype>(raw.size(), padded.size())));
+
+    const CryptoPP::Integer message(reinterpret_cast<const CryptoPP::byte *>(padded.constData()),
+                                   size_t(padded.size()));
+    const CryptoPP::Integer encrypted = a_exp_b_mod_c(message, exponent, modulus);
+    QByteArray out(128, '\0');
+    encrypted.Encode(reinterpret_cast<CryptoPP::byte *>(out.data()), out.size());
+    return QString::fromLatin1(out.toHex().toUpper());
+}
+
+void KugouApi::onFollowedArtists(int page, int pageSize)
+{
+    Q_UNUSED(page) Q_UNUSED(pageSize)
+    const QString token = cookieValue({"token", "t"});
+    const QString userid = cookieValue({"userid", "user_id", "KugooID"});
+    if (token.isEmpty() || userid.isEmpty()) {
+        emit resultReady(ApiAction::FollowedArtists, ApiCommon::listResult({}), Source);
+        return;
+    }
+
+    const QString payload = QStringLiteral("{\"clienttime\":%1,\"token\":\"%2\"}")
+                                .arg(QDateTime::currentSecsSinceEpoch())
+                                .arg(token);
+    const QString body = QStringLiteral(
+        "{\"merge\":2,\"need_iden_type\":1,"
+        "\"ext_params\":\"k_pic,jumptype,singerid,score\","
+        "\"userid\":\"%1\",\"type\":0,\"id_type\":0,\"p\":\"%2\"}")
+        .arg(userid, rsaEncryptPayload(payload));
+
+    QVariantMap params = liteBaseParams();
+    params.insert("plat", 1);
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltLite, body.toUtf8())));
+
+    ApiHttp::request(m_nam, this, withQuery("https://gateway.kugou.com/v4/follow_list", params),
+                     kUa, "https://www.kugou.com/", m_cookie.toUtf8(),
+                     QNetworkAccessManager::PostOperation, body.toUtf8(),
+                     [this](const QByteArray &raw, QNetworkReply::NetworkError) {
+        const QJsonObject json = QJsonDocument::fromJson(raw).object();
+        if (json.value("status").toInt() != 1)
+            qWarning() << "[kugou] follow_list 失败 error_code:" << json.value("error_code").toInt();
+        QVariantList info;
+        const auto firstText = [](const QJsonObject &obj, std::initializer_list<const char *> keys) {
+            for (const char *key : keys) {
+                const QString text = obj.value(QLatin1String(key)).toString();
+                if (!text.isEmpty())
+                    return text;
+            }
+            return QString();
+        };
+        const QJsonObject lists = json.value("data").toObject().value("lists").toObject();
+        for (auto it = lists.begin(); it != lists.end(); ++it) {
+            for (const QJsonValue &value : it.value().toArray()) {
+                const QJsonObject singer = value.toObject();
+                const QString name = firstText(singer, {"singername", "singer_name", "name"});
+                if (name.isEmpty())
+                    continue;
+                info << ApiCommon::song(
+                    name, QString(),
+                    firstText(singer, {"pic", "img", "avatar", "headimg"}),
+                    firstText(singer, {"singerid", "singer_id", "userid", "id"}));
+            }
+        }
+        emit resultReady(ApiAction::FollowedArtists, ApiCommon::listResult(info), Source);
+                     },
+                     {{"dfid", m_dfid.toUtf8()},
+                      {"mid", m_mid.toUtf8()},
+                      {"clienttime", params.value("clienttime").toString().toUtf8()},
+                      {"kg-thash", "5d816a0"},
+                      {"x-router", "relationuser.kugou.com"}});
 }
 
 void KugouApi::onRecommendSongs(int page, int pageSize)
@@ -919,25 +1257,28 @@ void KugouApi::onHotPlaylistMenu(int type)
     });
 }
 
-void KugouApi::onHotPlaylists(int page, int pageSize)
+static const QStringList &specialKeywords()
 {
-    static const QStringList kKeywords{
+    static const QStringList keywords{
         QStringLiteral("热门"), QStringLiteral("古风"), QStringLiteral("粤语"),
         QStringLiteral("摇滚"), QStringLiteral("车载"), QStringLiteral("电音"),
-        QStringLiteral("民谣"), QStringLiteral("爵士")};
-    constexpr int kPagesPerKeyword = 20;
-    const int index = qMax(page, 1) - 1;
+        QStringLiteral("民谣"), QStringLiteral("爵士"), QStringLiteral("轻音乐"),
+        QStringLiteral("说唱")};
+    return keywords;
+}
 
+void KugouApi::searchSpecial(const QString &keyword, int page, int pageSize,
+                             const QString &action)
+{
     QUrl url("http://mobilecdnbj.kugou.com/api/v3/search/special");
     QUrlQuery q;
     q.addQueryItem("plat", "0");
-    q.addQueryItem("keyword", kKeywords.at(index % kKeywords.size()));
-    q.addQueryItem("page",
-                   QString::number(index / kKeywords.size() % kPagesPerKeyword + 1));
+    q.addQueryItem("keyword", keyword);
+    q.addQueryItem("page", QString::number(qMax(page, 1)));
     q.addQueryItem("pagesize", QString::number(qMax(pageSize, 1)));
     url.setQuery(q);
 
-    get(url.toString(), [this](const QJsonObject &json) {
+    get(url.toString(), [this, action](const QJsonObject &json) {
         QVariantList info;
         for (const QJsonValue &v : json.value("data").toObject()
                                      .value("info").toArray()) {
@@ -953,9 +1294,29 @@ void KugouApi::onHotPlaylists(int page, int pageSize)
                 QString(), QString(), 0,
                 playCount(s));
         }
-        emit resultReady(ApiAction::HotPlaylists,
-                         ApiCommon::listResult(info), Source);
+        emit resultReady(action, ApiCommon::listResult(info), Source);
     });
+}
+
+void KugouApi::onHotPlaylists(int page, int pageSize)
+{
+    constexpr int kPagesPerKeyword = 20;
+    const int index = qMax(page, 1) - 1;
+    const QStringList &keywords = specialKeywords();
+    searchSpecial(keywords.at(index % keywords.size()),
+                  index / keywords.size() % kPagesPerKeyword + 1,
+                  pageSize, ApiAction::HotPlaylists);
+}
+
+void KugouApi::onRecommendPlaylists(int page, int pageSize)
+{
+    if (page <= 1) {
+        const QStringList &keywords = specialKeywords();
+        m_recommendKeyword = keywords.at(QRandomGenerator::global()->bounded(int(keywords.size())));
+        m_recommendPage = QRandomGenerator::global()->bounded(1, 20);
+    }
+    searchSpecial(m_recommendKeyword, m_recommendPage + qMax(page, 1) - 1, pageSize,
+                  ApiAction::RecommendPlaylists);
 }
 
 
@@ -1182,6 +1543,8 @@ void KugouApi::requestPlayMeta(const QString &hash, int type, const QSharedPoint
         if (st->albumId.isEmpty())
             st->albumId = d.value("req_albumid").toVariant().toString();
         st->albumAudioId = d.value("album_audio_id").toVariant().toString();
+        st->metaPrivilege = d.value("privilege").toInt();
+        st->metaPayType = d.value("pay_type").toInt();
         st->metaDone = true;
         finishPlayInfo(hash, type, st);
     });
@@ -1266,6 +1629,11 @@ void KugouApi::finishWithFallback(const QString &hash, int type,
 
     if (transportError != 0)
         data.insert("error", transportError);
+    // 有地址但平台标记为无播放权限：多半是 30 秒试听，交给音源插件换完整版本
+    if (!freeUrl.isEmpty() && st->trackerUrl.isEmpty()
+        && (st->metaPrivilege >= 8 || st->metaPayType > 0)) {
+        data.insert("freeTrialInfo", QVariantMap{{"length", 30000}});
+    }
     if (freeUrl.isEmpty()) {
         data.insert("errReason", reason);
         qWarning() << "[kugou] 所有取址通道均无地址（VIP/付费或版权限制）hash:" << hash.left(8);
@@ -1327,7 +1695,7 @@ void KugouApi::requestSongInfo(const QJsonObject &params, const QString &hash, i
     const bool secondStep = params.contains("encode_album_audio_id");
     QJsonObject signedParams = params;
     signedParams.insert("signature",
-                        QString::fromLatin1(kugouWebSignature(params)));
+                        QString::fromLatin1(signature(params.toVariantMap(), kSaltWeb)));
 
     QUrlQuery q;
     const QStringList keys = signedParams.keys();
@@ -1419,27 +1787,28 @@ void KugouApi::requestLitePlayInfo(const QString &hash, int type,
 
     QVariantMap params = liteBaseParams();
     params.insert("module_id", 51);
-    params.insert("signature", QString::fromLatin1(liteAndroidSignature(params)));
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltLite)));
 
     QUrlQuery q;
     for (auto it = params.cbegin(); it != params.cend(); ++it)
         q.addQueryItem(it.key(), it.value().toString());
 
-    getLite("http://trackercdngz.kugou.com/v1/user_verify?" + q.toString(),
+    getLite("https://gateway.kugou.com/v1/user_verify?" + q.toString(),
             [this, hash, type, st, reason](const QJsonObject &json) {
                 const QString userAuth = json.value("data").toObject()
                                              .value("auth").toString();
                 if (userAuth.isEmpty()) {
-                    qWarning() << "[kugou] 概念版 user_verify 失败，落回 web 签名 status:"
+                    qWarning() << "[kugou] 概念版 user_verify 失败，尝试会员取址 status:"
                                << json.value("status").toInt()
                                << "err_code:" << json.value("error_code").toInt();
-                    requestSignedPlayInfo(hash, type, st, reason);
+                    requestPrivUrl(hash, type, st, reason);
                     return;
                 }
                 m_liteUserAuth = userAuth;
                 qInfo() << "[kugou] 概念版用户级 auth 已获取，继续取歌曲授权" << hash.left(8);
                 requestLiteSongAuth(hash, type, st, userAuth, reason);
-            });
+            },
+            QByteArrayLiteral("trackercdngz.kugou.com"));
 }
 
 void KugouApi::requestLiteSongAuth(const QString &hash, int type,
@@ -1453,13 +1822,13 @@ void KugouApi::requestLiteSongAuth(const QString &hash, int type,
                   st->albumAudioId.isEmpty() ? 0 : st->albumAudioId.toLongLong());
     params.insert("clientver", 11561);
     params.insert("hash", hash.toLower());
-    params.insert("signature", QString::fromLatin1(liteAndroidSignature(params)));
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltLite)));
 
     QUrlQuery q;
     for (auto it = params.cbegin(); it != params.cend(); ++it)
         q.addQueryItem(it.key(), it.value().toString());
 
-    getLite("http://trackercdngz.kugou.com/v1/authorization?" + q.toString(),
+    getLite("https://gateway.kugou.com/v1/authorization?" + q.toString(),
             [this, hash, type, st, reason](const QJsonObject &json) {
                 const QJsonObject d = json.value("data").toObject();
                 const QString auth = d.value("auth").toString();
@@ -1468,15 +1837,16 @@ void KugouApi::requestLiteSongAuth(const QString &hash, int type,
                 if (auth.isEmpty() || openTime.isEmpty()) {
 
                     m_liteUserAuth.clear();
-                    qWarning() << "[kugou] 概念版歌曲授权失败，落回 web 签名 status:"
+                    qWarning() << "[kugou] 概念版歌曲授权失败，尝试会员取址 status:"
                                << json.value("status").toInt()
                                << "err_code:" << json.value("error_code").toInt();
-                    requestSignedPlayInfo(hash, type, st, reason);
+                    requestPrivUrl(hash, type, st, reason);
                     return;
                 }
                 qInfo() << "[kugou] 概念版歌曲授权已获取，换播放地址" << hash.left(8);
                 requestLiteUrlStep(hash, type, st, auth, openTime, m_quality, reason);
-            });
+            },
+            QByteArrayLiteral("trackercdngz.kugou.com"));
 }
 
 void KugouApi::requestLiteUrlStep(const QString &hash, int type,
@@ -1518,7 +1888,7 @@ void KugouApi::requestLiteUrlStep(const QString &hash, int type,
                   liteSignKey(lower, "3116", m_mid,
                               userid.isEmpty() ? "0" : userid));
 
-    params.insert("signature", QString::fromLatin1(liteAndroidSignature(params)));
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltLite)));
 
     QUrlQuery q;
     for (auto it = params.cbegin(); it != params.cend(); ++it)
@@ -1554,7 +1924,7 @@ void KugouApi::requestLiteUrlStep(const QString &hash, int type,
                     }
                     qWarning() << "[kugou] 概念版取址无地址 status:" << status
                                << "err_code:" << json.value("error_code").toInt();
-                    requestSignedPlayInfo(hash, type, st, reason);
+                    requestPrivUrl(hash, type, st, reason);
                     return;
                 }
 
@@ -1572,8 +1942,133 @@ void KugouApi::requestLiteUrlStep(const QString &hash, int type,
                 data.insert("backup_url", url);
                 data.insert("hash", hash);
                 data.insert("type", type);
+                if (json.value("is_free_part").toInt() == 1
+                    || dd.value("is_free_part").toInt() == 1)
+                    data.insert("freeTrialInfo", QVariantMap{{"length", 30000}});
                 emit resultReady(ApiAction::MusicInfo, data, Source);
             });
+}
+
+void KugouApi::requestPrivUrl(const QString &hash, int type,
+                              const QSharedPointer<PlayRequest> &st, const QString &reason)
+{
+    const QString lower = hash.toLower();
+    const QString userid = cookieValue({"userid", "user_id", "KugooID"});
+    const QString uid = userid.isEmpty() ? QStringLiteral("0") : userid;
+    const QString vipToken = cookieValue({"vip_token", "viptoken"});
+    const QString vipType = cookieValue({"vip_type", "viptype"});
+    if (vipToken.isEmpty()) {
+        requestSignedPlayInfo(hash, type, st, reason);
+        return;
+    }
+
+    QJsonObject resource;
+    resource.insert("album_audio_id", st->albumAudioId.toLongLong());
+    resource.insert("collect_list_id", "3");
+    resource.insert("collect_time", QDateTime::currentMSecsSinceEpoch());
+    resource.insert("hash", lower);
+    resource.insert("id", 0);
+    resource.insert("page_id", 1);
+    resource.insert("type", "audio");
+
+    QJsonObject tracker;
+    tracker.insert("all_m", 1);
+    tracker.insert("auth", "");
+    tracker.insert("is_free_part", 0);
+    tracker.insert("key", liteSignKey(lower, "3116", m_mid, uid));
+    tracker.insert("module_id", 0);
+    tracker.insert("need_climax", 1);
+    tracker.insert("need_xcdn", 1);
+    tracker.insert("open_time", "");
+    tracker.insert("pid", "411");
+    tracker.insert("pidversion", "3001");
+    tracker.insert("priv_vip_type", "6");
+    tracker.insert("viptoken", vipToken);
+
+    QJsonArray qualities;
+    for (const char *q : {"128", "320", "flac", "high", "multitrack",
+                          "viper_atmos", "viper_tape", "viper_clear", "super"})
+        qualities.append(QLatin1String(q));
+
+    QJsonObject body;
+    body.insert("area_code", "1");
+    body.insert("behavior", "play");
+    body.insert("qualities", qualities);
+    body.insert("resource", resource);
+    body.insert("token", cookieValue({"token", "t"}));
+    body.insert("userid", uid);
+    body.insert("vip", vipType.isEmpty() ? 0 : vipType.toInt());
+    body.insert("tracker_param", tracker);
+
+    const QByteArray clienttime = QByteArray::number(QDateTime::currentSecsSinceEpoch());
+    const QList<QPair<QByteArray, QByteArray>> headers{
+        { QByteArrayLiteral("x-router"), QByteArrayLiteral("tracker.kugou.com") },
+        { QByteArrayLiteral("dfid"), m_dfid.toUtf8() },
+        { QByteArrayLiteral("clienttime"), clienttime },
+        { QByteArrayLiteral("mid"), m_mid.toUtf8() },
+    };
+
+    // 网关要求参数在 query 里签名（签名串还要拼上请求体），body 只放业务数据
+    const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    QVariantMap params = liteBaseParams();
+    params.insert("signature", QString::fromLatin1(signature(params, kSaltLite, payload)));
+
+    ApiHttp::postJson(m_nam, this, withQuery(QStringLiteral("https://gateway.kugou.com/v6/priv_url"), params),
+                      payload, kAndroidUa,
+                      "https://www.kugou.com/", m_cookie.toUtf8(),
+                      [this, hash, type, st, reason, lower](const QJsonObject &json) {
+                          QJsonObject data = json.value("data").toObject();
+                          QString url;
+                          const QString preferred =
+                              m_quality >= 2 ? QStringLiteral("flac")
+                                             : (m_quality == 1 ? QStringLiteral("320")
+                                                               : QStringLiteral("128"));
+                          QString fallbackUrl;
+                          const QJsonArray urls = data.value("urls").toArray();
+                          for (const QJsonValue &v : urls) {
+                              const QJsonObject item = v.toObject();
+                              const QString itemUrl = item.value("url").toString();
+                              if (itemUrl.isEmpty())
+                                  continue;
+                              if (fallbackUrl.isEmpty())
+                                  fallbackUrl = itemUrl;
+                              if (itemUrl.contains(preferred))
+                                  url = itemUrl;
+                          }
+                          if (url.isEmpty())
+                              url = fallbackUrl;
+                          if (url.isEmpty()) {
+                              const QJsonValue raw = data.value("url");
+                              if (raw.isString())
+                                  url = raw.toString();
+                              else if (raw.isArray() && !raw.toArray().isEmpty())
+                                  url = raw.toArray().first().toString();
+                          }
+                          if (url.isEmpty()) {
+                              qWarning() << "[kugou] 会员取址无地址 status:"
+                                         << json.value("status").toInt()
+                                         << "err_code:" << json.value("error_code").toInt();
+                              requestSignedPlayInfo(hash, type, st, reason);
+                              return;
+                          }
+
+                          QString ext = data.value("extName").toString();
+                          if (ext.isEmpty())
+                              ext = url.section(QLatin1Char('.'), -1);
+                          QVariantMap out = st->meta;
+                          QString fileName = out.value("fileName").toString();
+                          const int dot = fileName.lastIndexOf(QLatin1Char('.'));
+                          if (!ext.isEmpty() && dot > 0)
+                              fileName = fileName.left(dot) + QLatin1Char('.') + ext;
+                          out.insert("fileName", fileName);
+                          out.insert("url", url);
+                          out.insert("backup_url", url);
+                          out.insert("hash", hash);
+                          out.insert("type", type);
+                          qInfo() << "[kugou] 会员取址成功" << lower.left(8);
+                          emit resultReady(ApiAction::MusicInfo, out, Source);
+                      },
+                      headers);
 }
 
 void KugouApi::onLyricInfo(const QString &hash, int duration)

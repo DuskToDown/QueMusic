@@ -3,9 +3,9 @@
 
 import QtQuick
 import QueMusic 1.0
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 
-Button {
+AbstractButton {
     id: root
     width: 36
     height: 36

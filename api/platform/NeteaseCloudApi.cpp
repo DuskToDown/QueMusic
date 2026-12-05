@@ -187,6 +187,19 @@ QVariantList parsePlaylists(const QVariantList &playlists)
     return info;
 }
 
+QVariantList parseArtists(const QVariantList &artists)
+{
+    QVariantList info;
+    info.reserve(artists.size());
+    for (const QVariant &value : artists) {
+        const QVariantMap artist = value.toMap();
+        info.append(ApiCommon::song(artist.value("name").toString(), QString(),
+                                    artist.value("picUrl").toString(),
+                                    songId(artist.value("id"))));
+    }
+    return info;
+}
+
 }
 
 class CloudWorker : public QObject
@@ -209,17 +222,46 @@ public slots:
             return result;
         };
 
-        const QVariantMap raw = invoke(member, arg);
+        QVariantMap callArg = arg;
+        if (action == QLatin1String("getUserPlaylists") || action == QLatin1String("getUserFavorites")) {
+            if (callArg.value("uid").toString().isEmpty()) {
+                if (m_uid <= 0) {
+                    const QVariantMap status = invoke("login_status", {});
+                    m_uid = status.value("body").toMap().value("profile").toMap()
+                                .value("userId").toLongLong();
+                }
+                callArg.insert("uid", QString::number(m_uid));
+            }
+        }
+
+        const QVariantMap raw = invoke(member, callArg);
         const bool transportFailed = raw.value("status").toInt() >= 500;
         QVariantMap effective = raw;
         if (transportFailed)
             effective.insert("error", raw.value("status"));
+
+        if (action == QLatin1String("getUserFavorites") && !transportFailed) {
+            const QVariantList ids = raw.value("body").toMap().value("ids").toList();
+            const int offset = qMax(0, callArg.value("offset").toInt());
+            const int limit = qMax(1, callArg.value("limit").toInt());
+            QStringList wanted;
+            for (int i = offset; i < ids.size() && wanted.size() < limit; ++i)
+                wanted << QString::number(ids.at(i).toLongLong());
+            QVariantList songs;
+            if (!wanted.isEmpty())
+                songs = invoke("song_detail", {{"ids", wanted.join(QLatin1Char(','))}})
+                            .value("body").toMap().value("songs").toList();
+            QVariantMap body = effective.value("body").toMap();
+            body.insert("songs", songs);
+            effective.insert("body", body);
+        }
 
         if (action == QLatin1String("getMusicInfo")) {
             static const char *kLevels[] = {"standard", "exhigh", "lossless", "hires"};
             const int requested = qBound(0, call.value("quality").toInt(), 3);
             QString playUrl;
             bool unavailable = false;
+            QVariant trial;
             for (int level = requested; level >= 0; --level) {
                 QVariantMap urlArg;
                 urlArg.insert("id", arg.value("id"));
@@ -235,15 +277,19 @@ public slots:
                     continue;
                 const QVariantMap first = urlData.first().toMap();
                 playUrl = first.value("url").toString();
-                if (playUrl.isEmpty())
+                if (playUrl.isEmpty()) {
                     unavailable = true;
-                const int fee = first.value("fee").toInt();
-                if (fee > 1 && playUrl.isEmpty())
+                } else {
+                    trial = first.value("freeTrialInfo");
                     break;
-                if (!playUrl.isEmpty())
+                }
+                const int fee = first.value("fee").toInt();
+                if (fee > 1)
                     break;
             }
             effective.insert("play_url", playUrl);
+            if (trial.isValid() && !trial.isNull())
+                effective.insert("freeTrialInfo", trial);
             if (playUrl.isEmpty() && unavailable)
                 effective.insert("url_unavailable", true);
         }
@@ -251,7 +297,7 @@ public slots:
         emit result(action, mapResult(action, effective, call), kSource);
     }
 
-    void setCookie(const QString &cookie) { helper()->set_cookie(cookie); }
+    void setCookie(const QString &cookie) { helper()->set_cookie(cookie); m_uid = 0; }
 
 signals:
     void result(const QString &action, const QVariant &data, int source);
@@ -306,6 +352,34 @@ private:
                                                 album.value("picUrl").toString(), songId(album.value("id")), 0, album.value("name").toString()));
                 }
             }
+        } else if (action == QLatin1String("searchMvs")
+                   || action == QLatin1String("searchMvsCandidates")) {
+            const QVariantMap result = data.value("result").toMap();
+            const QVariantList mvs = result.value("mvs").toList();
+            info.reserve(mvs.size());
+            for (const QVariant &value : mvs) {
+                const QVariantMap mv = value.toMap();
+                QString artist = mv.value("artistName").toString();
+                if (artist.isEmpty()) {
+                    const QVariantList artists = mv.value("artists").toList();
+                    if (!artists.isEmpty())
+                        artist = artists.first().toMap().value("name").toString();
+                }
+                const qint64 duration = mv.value("duration").toLongLong();
+                QVariantMap item = ApiCommon::song(
+                    mv.value("name").toString(), artist, mv.value("cover").toString(),
+                    songId(mv.value("id")), int(duration / 1000), QString(), QString(),
+                    QString(), ApiCommon::kPaytypeFree,
+                    mv.value("playCount").toLongLong());
+                info << item;
+            }
+        } else if (action == QLatin1String("getMvInfo")) {
+            const QVariantMap mv = data.value("data").toMap();
+            QVariantMap out{{"url", mv.value("url").toString()},
+                            {"hash", call.value("arg").toMap().value("id").toString()}};
+            if (transportFailed)
+                out.insert("error", transportError);
+            return out;
         } else if (action == QLatin1String("getPlaylistMenu")) {
             const QVariantMap categories = data.value("categories").toMap();
             const QVariantList subs = data.value("sub").toList();
@@ -319,7 +393,8 @@ private:
                                         {"category", categories.value(sub.value("category").toString()).toString()}});
             }
         } else if (action == QLatin1String("getMusicPlaylists")
-                   || action == QLatin1String("getHotPlaylists")) {
+                   || action == QLatin1String("getHotPlaylists")
+                   || action == QLatin1String("getRecommendPlaylists")) {
             info = parsePlaylists(data.value("playlists").toList());
         } else if (action == QLatin1String("getPlaylistSongs")
                    || action == QLatin1String("getMusicToplist")
@@ -404,6 +479,8 @@ private:
                                {"author_name", author}, {"singer_img", singerImg}, {"album_img", albumImg},
                                {"timeLength", dt > 0 ? int(dt / 1000) : int(song.value("duration").toLongLong() / 1000)},
                                {"fileName", (fileName.isEmpty() ? "unknown" : fileName) + ".mp3"}, {"hash", hash}, {"type", type}};
+            if (raw.contains("freeTrialInfo"))
+                detail.insert("freeTrialInfo", raw.value("freeTrialInfo"));
             if (transportFailed) detail.insert("error", transportError);
             return detail;
         } else if (action == QLatin1String("getLyricInfo")) {
@@ -429,6 +506,12 @@ private:
             QVariantMap detail{{"info", lyrics}, {"translate", translate}, {"hash", call.value("arg").toMap().value("id").toString()}};
             if (transportFailed) detail.insert("error", transportError);
             return detail;
+        } else if (action == QLatin1String("getUserPlaylists")) {
+            info = parsePlaylists(data.value("playlist").toList());
+        } else if (action == QLatin1String("getUserFavorites")) {
+            info = parseSongList(data.value("songs").toList());
+        } else if (action == QLatin1String("getFollowedArtists")) {
+            info = parseArtists(data.value("data").toList());
         } else {
             qWarning() << "[NeteaseCloudApi] 未知 action:" << action;
         }
@@ -440,6 +523,7 @@ private:
     }
 
     ApiHelper *m_api = nullptr;
+    qint64 m_uid = 0;
 };
 
 NeteaseCloudApi::NeteaseCloudApi(QObject *parent)
@@ -536,6 +620,21 @@ void NeteaseCloudApi::onSearchLyrics(const QString &keyword, int page, int pageS
             {{"ntype", 1}});
 }
 
+void NeteaseCloudApi::onSearchMvs(const QString &keyword, int page, int pageSize,
+                                const QString &action)
+{
+    enqueue(action, "cloudsearch",
+            {{"keywords", keyword},
+             {"type", 1004},
+             {"limit", pageSize},
+             {"offset", qMax(0, page - 1) * pageSize}});
+}
+
+void NeteaseCloudApi::onMvInfo(const QString &mvid)
+{
+    enqueue(ApiAction::MvInfo, "mv_url", {{"id", mvid}, {"r", 1080}});
+}
+
 void NeteaseCloudApi::onPlaylistMenu(int type)
 {
     Q_UNUSED(type);
@@ -555,6 +654,24 @@ void NeteaseCloudApi::onMusicPlaylists(const QString &tagid, int page, int pageS
              {"order", "hot"},
              {"offset", (page - 1) * pageSize},
              {"limit", pageSize}});
+}
+
+void NeteaseCloudApi::onUserPlaylists(int page, int pageSize)
+{
+    enqueue(ApiAction::UserPlaylists, "user_playlist",
+            {{"limit", pageSize}, {"offset", (page - 1) * pageSize}});
+}
+
+void NeteaseCloudApi::onUserFavoriteSongs(int page, int pageSize)
+{
+    enqueue(ApiAction::UserFavoriteSongs, "likelist",
+            {{"limit", pageSize}, {"offset", (page - 1) * pageSize}});
+}
+
+void NeteaseCloudApi::onFollowedArtists(int page, int pageSize)
+{
+    enqueue(ApiAction::FollowedArtists, "artist_sublist",
+            {{"limit", pageSize}, {"offset", (page - 1) * pageSize}});
 }
 
 void NeteaseCloudApi::onPlaylistSongs(const QString &listid, int page, int pageSize)
@@ -584,6 +701,17 @@ void NeteaseCloudApi::onHotPlaylists(int page, int pageSize)
             {{"cat", QStringLiteral("全部")},
              {"order", "hot"},
              {"offset", (page - 1) * pageSize},
+             {"limit", pageSize}});
+}
+
+void NeteaseCloudApi::onRecommendPlaylists(int page, int pageSize)
+{
+    if (page <= 1)
+        m_recommendOffset = QRandomGenerator::global()->bounded(0, 24) * qMax(pageSize, 1);
+    enqueue("getRecommendPlaylists", "top_playlist",
+            {{"cat", QStringLiteral("全部")},
+             {"order", "hot"},
+             {"offset", m_recommendOffset + (qMax(page, 1) - 1) * pageSize},
              {"limit", pageSize}});
 }
 

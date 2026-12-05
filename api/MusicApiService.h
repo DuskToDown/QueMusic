@@ -11,6 +11,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <QVariant>
+#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtQmlIntegration/qqmlintegration.h>
@@ -26,6 +27,7 @@ class ApiResultRouter;
 class BilibiliApi;
 class KugouApi;
 class LocalMedia;
+class MvProxy;
 class NeteaseCloudApi;
 class AppleMusicApi;
 class PlaybackCoordinator;
@@ -47,6 +49,7 @@ class MusicApiService : public QObject
     Q_PROPERTY(QStringList sourceNames READ sourceNames NOTIFY sourcesChanged FINAL)
     Q_PROPERTY(QVariantList sourceIds READ sourceIds NOTIFY sourcesChanged FINAL)
     Q_PROPERTY(int soundQuality READ soundQuality WRITE setSoundQuality NOTIFY soundQualityChanged FINAL)
+    Q_PROPERTY(QVariantList sourcePlugins READ sourcePlugins NOTIFY sourcePluginsChanged FINAL)
 
     Q_PROPERTY(OnlineListModel *searchSongsResults READ searchSongsResults CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *newSongs READ newSongs CONSTANT FINAL)
@@ -55,6 +58,7 @@ class MusicApiService : public QObject
     Q_PROPERTY(OnlineListModel *allPlaylistMenu READ allPlaylistMenu CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *playlistSong READ playlistSong CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *hotPlayLists READ hotPlayLists CONSTANT FINAL)
+    Q_PROPERTY(OnlineListModel *recommendPlaylists READ recommendPlaylists CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *getHotlistMenu READ getHotlistMenu CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *musicToplist READ musicToplist CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *toplistList READ toplistList CONSTANT FINAL)
@@ -62,7 +66,19 @@ class MusicApiService : public QObject
     Q_PROPERTY(OnlineListModel *personalFm READ personalFm CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *personalRadar READ personalRadar CONSTANT FINAL)
     Q_PROPERTY(OnlineListModel *comments READ comments CONSTANT FINAL)
+    Q_PROPERTY(OnlineListModel *userPlaylists READ userPlaylists CONSTANT FINAL)
+    Q_PROPERTY(OnlineListModel *userFavoriteSongs READ userFavoriteSongs CONSTANT FINAL)
+    Q_PROPERTY(OnlineListModel *followedArtists READ followedArtists CONSTANT FINAL)
     Q_PROPERTY(bool commentsHasMore READ commentsHasMore NOTIFY commentsHasMoreChanged FINAL)
+
+    Q_PROPERTY(QString mvTitle READ mvTitle NOTIFY mvMetaChanged FINAL)
+    Q_PROPERTY(QString mvArtist READ mvArtist NOTIFY mvMetaChanged FINAL)
+    Q_PROPERTY(QString mvCover READ mvCover NOTIFY mvMetaChanged FINAL)
+    Q_PROPERTY(QString mvSourceName READ mvSourceName NOTIFY mvMetaChanged FINAL)
+    Q_PROPERTY(int mvSourceId READ mvSourceId NOTIFY mvMetaChanged FINAL)
+    Q_PROPERTY(QString mvUrl READ mvUrl NOTIFY mvUrlChanged FINAL)
+    Q_PROPERTY(bool mvLoading READ mvLoading NOTIFY mvLoadingChanged FINAL)
+    Q_PROPERTY(QString mvError READ mvError NOTIFY mvErrorChanged FINAL)
 
     Q_PROPERTY(QVariantList lyricsData READ lyricsData WRITE setLyricsData NOTIFY lyricsDataChanged FINAL)
     Q_PROPERTY(QVariantList lyricsTranslate READ lyricsTranslate WRITE setLyricsTranslate NOTIFY lyricsTranslateChanged FINAL)
@@ -106,11 +122,21 @@ public:
     Q_INVOKABLE void reloadSources();
 
     OnlineListModel *searchSongsResults() { return &m_searchSongsResults; }
+
+    QString mvTitle() const { return m_mvTitle; }
+    QString mvArtist() const { return m_mvArtist; }
+    QString mvCover() const { return m_mvCover; }
+    QString mvSourceName() const { return sourceNameOf(m_mvSource); }
+    int mvSourceId() const { return m_mvSource; }
+    QString mvUrl() const { return m_mvUrl; }
+    bool mvLoading() const { return m_mvLoading; }
+    QString mvError() const { return m_mvError; }
     OnlineListModel *newSongs() { return &m_newSongs; }
     OnlineListModel *recommendSongs() { return &m_recommendSongs; }
     OnlineListModel *musicPlaylists() { return &m_musicPlaylists; }
     OnlineListModel *playlistSong() { return &m_playlistSong; }
     OnlineListModel *hotPlayLists() { return &m_hotPlayLists; }
+    OnlineListModel *recommendPlaylists() { return &m_recommendPlaylists; }
     OnlineListModel *getHotlistMenu() { return &m_getHotlistMenu; }
     OnlineListModel *musicToplist() { return &m_musicToplist; }
     OnlineListModel *toplistList() { return &m_toplistList; }
@@ -118,6 +144,9 @@ public:
     OnlineListModel *personalFm() { return &m_personalFm; }
     OnlineListModel *personalRadar() { return &m_personalRadar; }
     OnlineListModel *comments() { return &m_comments; }
+    OnlineListModel *userPlaylists() { return &m_userPlaylists; }
+    OnlineListModel *userFavoriteSongs() { return &m_userFavoriteSongs; }
+    OnlineListModel *followedArtists() { return &m_followedArtists; }
     bool commentsHasMore() const { return m_commentsHasMore; }
     void setCommentsHasMore(bool hasMore);
 
@@ -148,10 +177,15 @@ public:
 
     DownloadManager *downloader() { return &m_downloader; }
     QString downloadPath() const { return m_downloader.downloadPath(); }
-    void setDownloadPath(const QString &path) { m_downloader.setDownloadPath(path); }
+    void setDownloadPath(const QString &path);
 
     Q_INVOKABLE void searchSongs(const QString &keyword, int type, int page, int pageSize,
                                  int source = -1);
+    Q_INVOKABLE void searchMvs(const QString &keyword, int page = 1, int pageSize = 20,
+                               int source = -1);
+    Q_INVOKABLE bool playMv(const QVariantMap &mv, int source = -1);
+    Q_INVOKABLE void switchMvSource(int source);
+    Q_INVOKABLE void retryMv();
     Q_INVOKABLE void getPlaylistMenu(int type, int source = -1);
     Q_INVOKABLE void getMusicPlaylists(const QString &tagid, int page = 1, int pageSize = 20,
                                        int source = -1);
@@ -162,6 +196,7 @@ public:
     Q_INVOKABLE void getRecommendSongs(int page = 1, int pageSize = 20, int source = -1);
     Q_INVOKABLE void getHotPlaylistMenu(int type, int source = -1);
     Q_INVOKABLE void getHotPlaylists(int page = 1, int pageSize = 20, int source = -1);
+    Q_INVOKABLE void getRecommendPlaylists(int page = 1, int pageSize = 20, int source = -1);
     Q_INVOKABLE void getNewSongs(int type, int page = 1, int pageSize = 20, int source = -1);
     Q_INVOKABLE void getAllToplist(int source = -1);
     Q_INVOKABLE void getMusicToplist(int page, int pageSize, int rankid, int source = -1);
@@ -171,6 +206,13 @@ public:
     Q_INVOKABLE void getSingerSongs(const QString &singerid, int page = 1, int pageSize = 20,
                                     int source = -1);
     Q_INVOKABLE void getMusicInfo(const QString &hash, int type = 0, int source = -1);
+    QVariantList sourcePlugins() const { return m_sourcePluginList; }
+    Q_INVOKABLE void setSourcePluginEnabled(int id, bool on);
+    Q_INVOKABLE QString importSourcePlugin(const QUrl &path);
+    Q_INVOKABLE QString removeSourcePlugin(int id);
+    Q_INVOKABLE void revealSourcePlugins();
+    Q_INVOKABLE void getMusicInfoAtQuality(const QString &hash, int type, int source,
+                                           int quality);
     Q_INVOKABLE void prefetchMusicInfo(const QString &hash, int source = -1);
     void invalidatePlayRequest();
     Q_INVOKABLE void getLyricInfo(const QString &hash, int duration, int source = -1);
@@ -178,6 +220,9 @@ public:
     Q_INVOKABLE void getPersonalRadar(int page = 1, int pageSize = 20, int source = -1);
     Q_INVOKABLE void getComments(const QString &hash, int page = 1, int pageSize = 30,
                                  int source = -1);
+    Q_INVOKABLE void getUserPlaylists(int page = 1, int pageSize = 20, int source = -1);
+    Q_INVOKABLE void getUserFavoriteSongs(int page = 1, int pageSize = 20, int source = -1);
+    Q_INVOKABLE void getFollowedArtists(int page = 1, int pageSize = 20, int source = -1);
 
     Q_INVOKABLE bool playSong(const QVariantMap &song, int source = -1);
     Q_INVOKABLE bool downloadSong(const QVariantMap &song, int source = -1);
@@ -205,7 +250,13 @@ signals:
                       const QString &artist, const QString &cover, int duration, int source);
     void playFailed(const QString &hash, int source);
     void songSourceChanged();
+    void mvMetaChanged();
+    void mvUrlChanged();
+    void mvLoadingChanged();
+    void mvErrorChanged();
+    void mvReady();
     void soundQualityChanged();
+    void sourcePluginsChanged();
     void sourcesChanged();
     void lyricsDataChanged();
     void lyricsTranslateChanged();
@@ -241,6 +292,7 @@ private:
 
     void rebuildSources();
     void rebuildPluginMappings();
+    void refreshSourcePlugins();
     void refreshAccountState();
 
     void beginRequest(const QString &action);
@@ -249,6 +301,14 @@ private:
     void setLyricIndex(int index);
     void rebuildLyricTimes(const QVariantList &list);
     void advanceLyricIndex();
+
+    void setMv(const QVariantMap &mv, int source);
+    void resolveMv();
+    void failMv(const QString &message);
+    void handleMvInfo(const QVariantMap &message, int source);
+    void handleMvCandidates(const QVariantList &items, int source);
+    static QVariantMap pickBestMv(const QVariantList &items, const QString &title,
+                                  const QString &artist);
 
     static AccountManager *s_accountManager;
     static MusicApiService *s_instance;
@@ -273,6 +333,8 @@ private:
     AccountManager *m_account = nullptr;
     QHash<int, SourceCredentials> m_credentials;
     QList<int> m_pluginSourceIds;
+    QString m_sourcesDir;
+    QVariantList m_sourcePluginList;
 
     QVariantList m_sourceList;
     QStringList m_sourceNames;
@@ -282,11 +344,26 @@ private:
     QVariantList m_lyricsTranslate;
 
     OnlineListModel m_searchSongsResults;
+
+    std::unique_ptr<MvProxy> m_mvProxy;
+
+    QVariantMap m_mvCurrent;
+    QString m_mvTitle;
+    QString m_mvArtist;
+    QString m_mvCover;
+    QString m_mvUrl;
+    QString m_mvError;
+    QString m_mvSearchTitle;
+    QString m_mvSearchArtist;
+    int m_mvSource = -1;
+    bool m_mvLoading = false;
+    bool m_mvSwitching = false;
     OnlineListModel m_newSongs;
     OnlineListModel m_recommendSongs;
     OnlineListModel m_musicPlaylists;
     OnlineListModel m_playlistSong;
     OnlineListModel m_hotPlayLists;
+    OnlineListModel m_recommendPlaylists;
     OnlineListModel m_getHotlistMenu;
     OnlineListModel m_musicToplist;
     OnlineListModel m_toplistList;
@@ -294,11 +371,15 @@ private:
     OnlineListModel m_personalFm;
     OnlineListModel m_personalRadar;
     OnlineListModel m_comments;
+    OnlineListModel m_userPlaylists;
+    OnlineListModel m_userFavoriteSongs;
+    OnlineListModel m_followedArtists;
     bool m_commentsHasMore = false;
 
     bool m_loadState = false;
     QHash<QString, int> m_pendingByAction;
     int m_pendingRequests = 0;
+    QHash<QString, qint64> m_inflight;
     QTimer m_requestWatchdog;
 
     QTimer m_lyricTimer;

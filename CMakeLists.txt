@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(QueMusic VERSION 0.6.0 LANGUAGES CXX)
+project(QueMusic VERSION 0.8.1 LANGUAGES CXX)
+
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOMOC_PATH_PREFIX ON)
@@ -12,6 +16,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(QUEMUSIC_ENABLE_LTO "Release 构建启用 LTO/IPO" ON)
 option(QUEMUSIC_QML_LINT "构建时对 QML 执行 qmllint" ON)
 option(QUEMUSIC_ENABLE_QMLTC "启用 qmltc 类型编译（实验性）" OFF)
+option(QUEMUSIC_STRIP_SYMBOLS "Release 剥离可执行文件符号表" ON)
+option(QUEMUSIC_SLIM_RUNTIME "部署时精简 Qt 运行时" ON)
 
 # 统一输出目录：可执行文件与动态库放 bin/，静态库放 lib/
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -39,9 +45,11 @@ qt_add_executable(${PROJECT_NAME}
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/widgets
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp/playback
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp/webdav
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp/plugins
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpp/module
     ${CMAKE_CURRENT_SOURCE_DIR}/api
     ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/taglib/taglib
     ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/taglib/taglib/toolkit
@@ -70,20 +78,10 @@ if(NOT MSVC AND NOT APPLE AND NOT CMAKE_BUILD_TYPE MATCHES "^[Dd]ebug$")
     target_link_options(${PROJECT_NAME} PRIVATE -Wl,--gc-sections)
 endif()
 
-# QWindowKit运行时库
-set(QUEMUSIC_QWK_RUNTIME_COPY ON)
-if(QWINDOWKIT_BUILD_STATIC)
-    set(QUEMUSIC_QWK_RUNTIME_COPY OFF)
-endif()
-
-# Linux / macOS 要把 QWindowKit 动态库放到可执行文件旁边
-if(NOT WIN32 AND QUEMUSIC_QWK_RUNTIME_COPY)
-    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:QWindowKit::Core>
-            $<TARGET_FILE:QWindowKit::Quick>
-            $<TARGET_FILE_DIR:${PROJECT_NAME}>
-        COMMENT "Copying QWindowKit runtime libraries next to the executable...")
+# 剥离符号表（MinGW Release 默认带完整 COFF 符号表，约占 exe 37%）
+if(QUEMUSIC_STRIP_SYMBOLS AND NOT MSVC AND NOT APPLE)
+    target_link_options(${PROJECT_NAME} PRIVATE
+        "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,-s>")
 endif()
 
 # LTO：合并本工程各翻译单元（Qt 动态库不参与）
@@ -122,12 +120,10 @@ elseif(APPLE)
 endif()
 
 set_source_files_properties(
-    components/Style.qml
     components/Theme.qml
-    components/Config.qml
     components/ShortCut.qml
     components/Options.qml
-    components/PluginSlots.qml
+    components/Desktop.qml
     components/Fonts.qml
     lyricsui/LyricsFreeConfig.qml
     lyricsui/Lyrics3DConfig.qml
@@ -137,8 +133,31 @@ set_source_files_properties(
 file(GLOB_RECURSE QML_COMPONENTS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS "components/*.qml")
 file(GLOB_RECURSE LAYOUT_QML RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS "layout/*.qml")
 file(GLOB_RECURSE PAGE_QML RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS "pages/*.qml")
+#file(GLOB_RECURSE PAGE_SET_QML RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS "pages/settings/*.qml")
 file(GLOB_RECURSE LYRICS_UI_QML RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS "lyricsui/*.qml")
 
+
+# 系统媒体集成（SMTC / MPRIS2 / Now Playing）：一个模块，按平台选后端
+set(QUE_MUSIC_MEDIA_SOURCES
+    cpp/platform/media/MediaSession.h
+    cpp/platform/media/MediaSession.cpp
+    cpp/platform/media/MediaSessionBackend.h
+)
+if(WIN32)
+    list(APPEND QUE_MUSIC_MEDIA_SOURCES
+        cpp/platform/media/WindowsSmtcManager.h
+        cpp/platform/media/WindowsSmtcManager.cpp
+        cpp/platform/media/SmtcMediaSessionBackend.h
+        cpp/platform/media/SmtcMediaSessionBackend.cpp)
+elseif(UNIX AND NOT APPLE)
+    # MPRIS2 依赖 QtDBus；没有该模块时退化为“无系统媒体控制”
+    find_package(Qt6 QUIET COMPONENTS DBus)
+    if(TARGET Qt6::DBus)
+        list(APPEND QUE_MUSIC_MEDIA_SOURCES
+            cpp/platform/media/MprisMediaSessionBackend.h
+            cpp/platform/media/MprisMediaSessionBackend.cpp)
+    endif()
+endif()
 
 # qmltc 白名单 / 跳过清单（QUEMUSIC_ENABLE_QMLTC=ON 且布局满足条件时才真正启用）
 set(QUE_MUSIC_QMLTC_ACTIVE FALSE)
@@ -173,19 +192,20 @@ qt6_add_qml_module(${PROJECT_NAME} # 默认导入项目的
         resources/window-bar/return.svg resources/window-bar/returnd.svg
         resources/window-bar/setting.svg resources/window-bar/settingd.svg
         resources/icon.ico
-        resources/loader.gif
+        resources/icon.png
+        resources/loader-light.gif
+        resources/loader-dark.gif
         resources/pic/back1.jpg
         resources/pic/back2.jpg
         resources/pic/back3.jpg
         resources/pic/cloudRainbow.png
         resources/app/header.png
-        resources/app/rainbowMusicIcon.png
+        resources/app/rainbowMusicIcon.jpg
         resources/fonts/feather.ttf
         resources/fonts/Figtree.otf
         resources/app/musicpic.png
         resources/app/cd.png
         resources/app/cdpoint.png
-        resources/app/icons/bronekox.jpg
         resources/app/icons/qticon.png
         resources/app/icons/qwk.png
     SOURCES
@@ -197,12 +217,12 @@ qt6_add_qml_module(${PROJECT_NAME} # 默认导入项目的
         cpp/MediaTypes.h
         cpp/DbService.cpp
         cpp/DbService.h
-        cpp/CoverHelper.cpp
-        cpp/CoverHelper.h
-        cpp/ColorExtractor.cpp
-        cpp/ColorExtractor.h
-        cpp/GetWave.cpp
-        cpp/GetWave.h
+        cpp/module/CoverHelper.cpp
+        cpp/module/CoverHelper.h
+        cpp/module/ColorExtractor.cpp
+        cpp/module/ColorExtractor.h
+        cpp/module/GetWave.cpp
+        cpp/module/GetWave.h
         cpp/FolderModel.cpp
         cpp/FolderModel.h
         cpp/DownloadManager.cpp
@@ -213,12 +233,20 @@ qt6_add_qml_module(${PROJECT_NAME} # 默认导入项目的
         cpp/Favorites.h
         cpp/AccountManager.cpp
         cpp/AccountManager.h
+        widgets/AppSettings.cpp
+        widgets/AppSettings.h
+        widgets/Config.cpp
+        widgets/Config.h
+        widgets/AppFont.cpp
+        widgets/AppFont.h
+        widgets/Style.cpp
+        widgets/Style.h
         cpp/LocalLyricsReader.cpp
         cpp/LocalLyricsReader.h
-        cpp/SpringAnimator.cpp
-        cpp/SpringAnimator.h
-        cpp/CustomFlow.cpp
-        cpp/CustomFlow.h
+        cpp/module/SpringAnimator.cpp
+        cpp/module/SpringAnimator.h
+        cpp/module/CustomFlow.cpp
+        cpp/module/CustomFlow.h
         cpp/QueueModel.cpp
         cpp/QueueModel.h
         cpp/playback/Playback.cpp
@@ -236,20 +264,23 @@ qt6_add_qml_module(${PROJECT_NAME} # 默认导入项目的
         cpp/webdav/WebDavModel.h
         cpp/webdav/WebDavStore.cpp
         cpp/webdav/WebDavStore.h
+        cpp/plugins/PluginMarket.cpp
+        cpp/plugins/PluginMarket.h
         cpp/plugins/PluginStore.cpp
         cpp/plugins/PluginStore.h
-        cpp/plugins/LyricsPluginStore.cpp
-        cpp/plugins/LyricsPluginStore.h
-        cpp/plugins/FunctionPluginStore.cpp
-        cpp/plugins/FunctionPluginStore.h
+        cpp/plugins/ZipReader.cpp
+        cpp/plugins/ZipReader.h
         cpp/SearchResultModel.cpp
         cpp/SearchResultModel.h
-        cpp/WindowsSmtcManager.cpp
-        cpp/WindowsSmtcManager.h
         cpp/LogManager.cpp
         cpp/LogManager.h
-        cpp/SystemTrayManager.cpp
-        cpp/SystemTrayManager.h
+        cpp/MvProxy.cpp
+        cpp/MvProxy.h
+        widgets/App.cpp
+        widgets/App.h
+        ${QUE_MUSIC_MEDIA_SOURCES}
+        widgets/SystemTrayManager.cpp
+        widgets/SystemTrayManager.h
         cpp/platform/WindowsAppIdentity.cpp
         cpp/platform/WindowsAppIdentity.h
         cpp/audio/AudioEngine.cpp
@@ -337,12 +368,12 @@ target_link_libraries(${PROJECT_NAME}
         Qt6::Core
         Qt6::Sql
         Qt6::Gui
+        Qt6::Widgets
         Qt6::Qml
         Qt6::Quick
         Qt6::Network
         Qt6::Multimedia
         Qt6::Concurrent
-        Qt6::Widgets
         QCloudMusicApi
         quemusic::taglib
         quemusic::zlib
@@ -350,13 +381,32 @@ target_link_libraries(${PROJECT_NAME}
         cryptopp::cryptopp
         LyricPvCore
         LyricPvCoreplugin
-    PUBLIC
         QWindowKit::Quick
 )
+
+# 系统媒体集成：按平台编译后端
+if(WIN32)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE QUEMUSIC_HAS_SMTC)
+elseif(APPLE)
+    # Now Playing 后端是 Objective-C++（OBJCXX 已在文件顶部启用），单独成库，避免影响主目标的 PCH
+    add_library(quemusic_media_mac STATIC
+        cpp/platform/media/MacMediaSessionBackend.h
+        cpp/platform/media/MacMediaSessionBackend.mm)
+    target_include_directories(quemusic_media_mac PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpp/platform/media)
+    target_compile_options(quemusic_media_mac PRIVATE "-fobjc-arc")
+    target_link_libraries(quemusic_media_mac PUBLIC Qt6::Core
+        "-framework MediaPlayer" "-framework AppKit")
+    target_link_libraries(${PROJECT_NAME} PRIVATE quemusic_media_mac)
+elseif(TARGET Qt6::DBus)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE QUEMUSIC_HAS_MPRIS)
+    target_link_libraries(${PROJECT_NAME} PRIVATE Qt6::DBus)
+endif()
+
 # Windows：SMTC 互操作（runtimeobject）与应用身份注册（COM / 注册表）
 if(WIN32)
-    # crypt32：WebDAV 密码用 DPAPI 加密存盘
-    target_link_libraries(${PROJECT_NAME} PRIVATE runtimeobject ole32 shell32 advapi32 crypt32)
+    # crypt32：WebDAV 密码用 DPAPI 加密存盘；avrt：音频线程走 MMCSS 调度
+    target_link_libraries(${PROJECT_NAME} PRIVATE runtimeobject ole32 shell32 advapi32 crypt32 avrt)
 
     # QWindowKit 的 DLL 输出在 _deps 下，需拷到 exe 同目录，否则运行时找不到 QWKCore/QWKQuick
     # （静态库已链进 exe，无需拷贝，见上方 QUEMUSIC_QWK_RUNTIME_COPY）
@@ -387,19 +437,23 @@ endif()
 if(NOT APPLE AND NOT CMAKE_BUILD_TYPE MATCHES "^[Dd]ebug$")
     qt_deploy_runtime(${PROJECT_NAME})
 
-    # 删掉部署产物里无用的 Qt Multimedia FFmpeg 后端（全项目无 MediaPlayer，省约 1.7MB）；
-    # 解码层要用的 avcodec/avformat/avutil/swresample 保留
-    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E rm -f
-                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/multimedia/ffmpegmediaplugin.dll"
-                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/swscale-8.dll"
-        COMMENT "Removing unused Qt Multimedia FFmpeg backend (saves ~1.7MB)...")
+    # MV 需要 QtMultimedia 的 FFmpeg 后端，不能再裁剪 ffmpegmediaplugin.dll / swscale
+
+    # 托盘已改回 QtWidgets 原生实现，不再需要 Qt.labs.platform
+    if(WIN32)
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E rm -rf
+                    "$<TARGET_FILE_DIR:${PROJECT_NAME}>/qml/Qt/labs/platform"
+            COMMAND ${CMAKE_COMMAND} -E rm -f
+                    "$<TARGET_FILE_DIR:${PROJECT_NAME}>/Qt6LabsPlatform.dll"
+            COMMENT "Removing unused Qt LabsPlatform plugin...")
+    endif()
 endif()
 
 
 
 
-# ds大肥鱼生成喵，没啥用
+# 没啥用,暂时留着喵
 # ---------------------------------------------------------------------------
 # 安装规则（Linux 打包：Flatpak / AUR / AppImage 共用）
 #
@@ -409,7 +463,7 @@ endif()
 #   bin/QueMusic
 #   share/applications/<app-id>.desktop
 #   share/metainfo/<app-id>.metainfo.xml
-#   share/icons/hicolor/512x512/apps/<app-id>.png
+#   share/icons/hicolor/<size>x<size>/apps/<app-id>.png  (16→512，由 packaging/make-icons.py 生成)
 # QML 与资源都已编入 qrc，不需要额外安装 QML 文件。
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
@@ -425,7 +479,11 @@ if(UNIX AND NOT APPLE)
             DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
     install(FILES packaging/linux/${QUE_MUSIC_APP_ID}.metainfo.xml
             DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
-    install(FILES resources/app/rainbowMusicIcon.png
-            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/512x512/apps
-            RENAME ${QUE_MUSIC_APP_ID}.png)
+    # freedesktop 图标：16→512 整套，由 packaging/make-icons.py linux 从设计稿生成。
+    # 只装一个尺寸时，启动器/任务栏在其它 DPI 下只能放大或缩小，容易糊。
+    foreach(_icon_size IN ITEMS 16 24 32 48 64 128 256 512)
+        install(FILES resources/icons/${_icon_size}.png
+                DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${_icon_size}x${_icon_size}/apps
+                RENAME ${QUE_MUSIC_APP_ID}.png)
+    endforeach()
 endif()

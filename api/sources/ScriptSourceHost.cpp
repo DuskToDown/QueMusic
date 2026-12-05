@@ -40,23 +40,40 @@ public:
         return doc.isArray() ? doc.toVariant() : QVariant(doc.object().toVariantMap());
     }
 
+    Q_INVOKABLE QString post(const QString &url, const QString &body,
+                             const QVariantMap &headers = {})
+    {
+        return QString::fromUtf8(fetch(url, headers, body.toUtf8()));
+    }
+
+    Q_INVOKABLE QVariant postJson(const QString &url, const QString &body,
+                                  const QVariantMap &headers = {})
+    {
+        const QJsonDocument doc = QJsonDocument::fromJson(fetch(url, headers, body.toUtf8()));
+        return doc.isArray() ? doc.toVariant() : QVariant(doc.object().toVariantMap());
+    }
+
 private:
-    QByteArray fetch(const QString &url, const QVariantMap &headers)
+    QByteArray fetch(const QString &url, const QVariantMap &headers,
+                     const QByteArray &payload = {})
     {
         QNetworkRequest request{QUrl(url)};
-        request.setTransferTimeout(12000);
+        request.setTransferTimeout(5000);
         request.setRawHeader("User-Agent", "QueMusic/1.0");
+        if (!payload.isEmpty())
+            request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         for (auto it = headers.cbegin(); it != headers.cend(); ++it)
             request.setRawHeader(it.key().toUtf8(), it.value().toString().toUtf8());
 
-        QNetworkReply *reply = m_nam->get(request);
+        QNetworkReply *reply = payload.isEmpty() ? m_nam->get(request)
+                                                 : m_nam->post(request, payload);
         QEventLoop loop;
         QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
         if (!reply->isFinished())
             loop.exec(QEventLoop::ExcludeUserInputEvents);
-        const QByteArray body = reply->readAll();
+        const QByteArray response = reply->readAll();
         reply->deleteLater();
-        return body;
+        return response;
     }
 
     QNetworkAccessManager *m_nam;
@@ -228,6 +245,17 @@ ScriptSourceWorker::Entry *ScriptSourceWorker::find(int id) const
 
 void ScriptSourceWorker::reload(const QString &dir)
 {
+    if (m_inCall) {
+        // fetch() 的嵌套事件循环会重入这里：此刻删 QJSEngine 等于释放正在执行的栈
+        m_reloadPending = true;
+        m_reloadDir = dir;
+        return;
+    }
+    reloadNow(dir);
+}
+
+void ScriptSourceWorker::reloadNow(const QString &dir)
+{
     for (Entry *entry : std::as_const(m_entries))
         delete entry->js;
     qDeleteAll(m_entries);
@@ -302,6 +330,30 @@ void ScriptSourceWorker::reload(const QString &dir)
 
 void ScriptSourceWorker::call(int source, const QString &action, const QVariantMap &args)
 {
+    if (m_inCall) {
+        m_pending.append(PendingCall{source, action, args});
+        return;
+    }
+    m_inCall = true;
+    callNow(source, action, args);
+    drain();
+}
+
+void ScriptSourceWorker::drain()
+{
+    if (m_reloadPending) {
+        m_reloadPending = false;
+        reloadNow(m_reloadDir);
+    }
+    while (!m_pending.isEmpty()) {
+        const PendingCall next = m_pending.takeFirst();
+        callNow(next.source, next.action, next.args);
+    }
+    m_inCall = false;
+}
+
+void ScriptSourceWorker::callNow(int source, const QString &action, const QVariantMap &args)
+{
     Entry *entry = find(source);
     if (!entry) {
         emit result(action, QVariantMap{
@@ -352,7 +404,6 @@ ScriptSourceHost::ScriptSourceHost(QObject *parent)
 {
     m_worker = new ScriptSourceWorker;
     m_worker->moveToThread(&m_thread);
-    connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(m_worker, &ScriptSourceWorker::plugins, this, [this](const QVariantList &list) {
         m_plugins = list;
         emit pluginsChanged();
@@ -367,11 +418,15 @@ ScriptSourceHost::ScriptSourceHost(QObject *parent)
 ScriptSourceHost::~ScriptSourceHost()
 {
     m_thread.quit();
-    if (m_thread.wait(2000))
-        return;
-    qWarning() << "[sources] 插件线程未退出，强制终止";
-    m_thread.terminate();
-    m_thread.wait(1000);
+    // 覆盖插件的 5s 传输超时：正常退出时 wait 会立刻返回，只有真卡死才走 terminate
+    if (!m_thread.wait(6000)) {
+        qWarning() << "[sources] 插件线程未退出，强制终止";
+        m_thread.terminate();
+        m_thread.wait(1000);
+    }
+    // worker 无 parent，线程停下后必须显式回收
+    delete m_worker;
+    m_worker = nullptr;
 }
 
 void ScriptSourceHost::setPluginDir(const QString &dir)

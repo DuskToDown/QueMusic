@@ -2,10 +2,17 @@
 // Copyright (c) 2026 QueMusic Contributors
 //
 #include "AccountManager.h"
+
+#include "../api/ApiHttp.h"
 #include "platform/KugouApi.h"
+#include "platform/QQMusicApi.h"
 #include "apihelper.h"
+#include "AppSettings.h"
+#include "DbService.h"
 
 #include <QCoreApplication>
+#include <QFile>
+#include <QStandardPaths>
 #include <QtConcurrent>
 #include <QDateTime>
 #include <QDebug>
@@ -13,13 +20,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QRegularExpression>
 #include <QNetworkAccessManager>
 #include <QNetworkCookie>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRandomGenerator>
-#include <QSettings>
 #include <QUrlQuery>
 
 namespace {
@@ -45,7 +52,32 @@ AccountManager::AccountManager(QObject *parent)
     m_kugouPollTimer->setInterval(3000);
     connect(m_kugouPollTimer, &QTimer::timeout, this, &AccountManager::pollKugou);
 
-    m_configPath = QCoreApplication::applicationDirPath() + QStringLiteral("/Account.ini");
+    m_bilibiliPollTimer = new QTimer(this);
+    m_bilibiliPollTimer->setInterval(2500);
+    connect(m_bilibiliPollTimer, &QTimer::timeout, this, &AccountManager::pollBilibili);
+
+    // Spotify web 凭证约 1 小时过期：定时用 sp_dc 换新
+    m_spotifyTokenTimer = new QTimer(this);
+    m_spotifyTokenTimer->setInterval(40 * 60 * 1000);
+    connect(m_spotifyTokenTimer, &QTimer::timeout, this, &AccountManager::refreshSpotifyToken);
+
+    // 登录态与数据库同目录：AppData 可写时在用户数据目录，便携版落在 exe/data
+    const QString dataDir = DbService::dataDir();
+    m_configPath = dataDir + QStringLiteral("/Account.ini");
+    if (!QFile::exists(m_configPath)) {
+        // 旧版本写在 exe 目录，上一版曾写在 ConfigLocation，两者都迁移一次
+        const QStringList legacy{
+            QCoreApplication::applicationDirPath() + QStringLiteral("/Account.ini"),
+            QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+                + QStringLiteral("/BroNekoX/Account.ini"),
+        };
+        for (const QString &path : legacy) {
+            if (path != m_configPath && QFile::exists(path)) {
+                QFile::copy(path, m_configPath);
+                break;
+            }
+        }
+    }
 
     loadPersisted();
 
@@ -102,19 +134,15 @@ QString AccountManager::ensureNeteaseDeviceId()
     if (!m_neteaseDeviceId.isEmpty())
         return m_neteaseDeviceId;
 
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(QStringLiteral("Netease"));
-    m_neteaseDeviceId = s.value(QStringLiteral("deviceId")).toString().trimmed();
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    m_neteaseDeviceId = s.value(QStringLiteral("Netease"), QStringLiteral("deviceId")).toString().trimmed();
 
     if (m_neteaseDeviceId.isEmpty()) {
         static const QString hex = QStringLiteral("0123456789ABCDEF");
         for (int i = 0; i < 52; ++i) // 与 SDK 生成格式一致（52 位大写 hex）
             m_neteaseDeviceId.append(hex.at(QRandomGenerator::global()->bounded(hex.size())));
-        QSettings w(m_configPath, QSettings::IniFormat);
-        w.beginGroup(QStringLiteral("Netease"));
-        w.setValue(QStringLiteral("deviceId"), m_neteaseDeviceId);
-        w.endGroup();
+        SettingsFile w(m_configPath);
+        w.setValue(QStringLiteral("Netease"), QStringLiteral("deviceId"), m_neteaseDeviceId);
         w.sync();
     }
     return m_neteaseDeviceId;
@@ -176,10 +204,8 @@ void AccountManager::ensureNeteaseAnonymousToken()
                                     .arg(body.value(QStringLiteral("message")).toString());
     } else {
         m_neteaseAnonymousToken = token;
-        QSettings s(m_configPath, QSettings::IniFormat);
-        s.beginGroup(QStringLiteral("Netease"));
-        s.setValue(QStringLiteral("anonymousToken"), token);
-        s.endGroup();
+        SettingsFile s(m_configPath);
+        s.setValue(QStringLiteral("Netease"), QStringLiteral("anonymousToken"), token);
         s.sync();
         m_api->set_cookie(mergeNeteaseIdentity(m_neteaseCookie));
         qWarning() << "[网易云] 设备匿名注册成功，已获取 MUSIC_A";
@@ -338,7 +364,7 @@ void AccountManager::kugouGet(const QString &baseUrl, const QString &path,
     for (const QString &k : customKeys)
         params.insert(k, customParams.value(k).toVariant().toString());
 
-    QByteArray sig = KugouApi::kugouWebSignature(params);
+    QByteArray sig = KugouApi::signature(params.toVariantMap(), KugouApi::SaltWeb);
     params.insert(QStringLiteral("signature"), QString::fromLatin1(sig));
 
     QUrlQuery query;
@@ -607,34 +633,7 @@ void AccountManager::startKugouQrLogin()
     m_kugouPollTimer->stop();
     m_kugouKey.clear();
 
-    // 设备信息（无则生成并持久化）
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(QStringLiteral("Kugou"));
-    m_kugouGuid = s.value(QStringLiteral("guid")).toString();
-    m_kugouDfid = s.value(QStringLiteral("dfid")).toString();
-    s.endGroup();
-    if (m_kugouGuid.isEmpty()) {
-        m_kugouGuid = KugouApi::randomGuid();
-        QSettings w(m_configPath, QSettings::IniFormat);
-        w.beginGroup(QStringLiteral("Kugou"));
-        w.setValue(QStringLiteral("guid"), m_kugouGuid);
-        w.endGroup();
-        w.sync();
-    }
-    if (m_kugouDfid.isEmpty()) {
-        // 酷狗 dfid 通常为 24 位大写字母+数字（与官方客户端一致）
-        static const char *pool = "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        QString dfid;
-        for (int i = 0; i < 24; ++i)
-            dfid.append(pool[QRandomGenerator::global()->bounded(36)]);
-        m_kugouDfid = dfid;
-        QSettings w(m_configPath, QSettings::IniFormat);
-        w.beginGroup(QStringLiteral("Kugou"));
-        w.setValue(QStringLiteral("dfid"), m_kugouDfid);
-        w.endGroup();
-        w.sync();
-    }
-    m_kugouMid = KugouApi::kugouMidFromGuid(m_kugouGuid);
+    ensureKugouDevice();
 
     setKugouQr(QrWaiting, QStringLiteral("正在获取二维码…"));
 
@@ -751,7 +750,16 @@ void AccountManager::onKugouPoll(QNetworkReply *reply)
             setKugouQr(QrError, QStringLiteral("登录失败：未获取到凭证"));
             return;
         }
-        m_kugouCookie = QStringLiteral("token=%1; userid=%2").arg(token, userid);
+        QStringList parts;
+        parts << QStringLiteral("token=%1").arg(token) << QStringLiteral("userid=%1").arg(userid);
+        // 会员取址（/v6/priv_url）依赖 vip_token / vip_type，二维码登录同样会下发
+        const QString vipToken = data.value(QStringLiteral("vip_token")).toString();
+        const int vipType = data.value(QStringLiteral("vip_type")).toInt();
+        if (!vipToken.isEmpty())
+            parts << QStringLiteral("vip_token=%1").arg(vipToken);
+        if (vipType > 0)
+            parts << QStringLiteral("vip_type=%1").arg(vipType);
+        m_kugouCookie = parts.join(QStringLiteral("; "));
         m_kugouNickname = data.value(QStringLiteral("nickname")).toString();
         if (m_kugouNickname.isEmpty())
             m_kugouNickname = QStringLiteral("酷狗用户(%1)").arg(userid);
@@ -773,36 +781,62 @@ void AccountManager::onKugouPoll(QNetworkReply *reply)
 // 退出登录时清掉该平台的持久化登录态（设备标识等保留）
 void AccountManager::clearLoginSettings(const QString &group)
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(group);
-    s.remove(QStringLiteral("cookie"));
-    s.remove(QStringLiteral("nickname"));
-    s.remove(QStringLiteral("avatar"));
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    s.remove(group, QStringLiteral("cookie"));
+    s.remove(group, QStringLiteral("nickname"));
+    s.remove(group, QStringLiteral("avatar"));
     s.sync();
 }
 
 void AccountManager::persistNetease()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(QStringLiteral("Netease"));
-    s.setValue(QStringLiteral("cookie"), m_neteaseCookie);
-    s.setValue(QStringLiteral("nickname"), m_neteaseNickname);
-    s.setValue(QStringLiteral("avatar"), m_neteaseAvatar);
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    s.setValue(QStringLiteral("Netease"), QStringLiteral("cookie"), m_neteaseCookie);
+    s.setValue(QStringLiteral("Netease"), QStringLiteral("nickname"), m_neteaseNickname);
+    s.setValue(QStringLiteral("Netease"), QStringLiteral("avatar"), m_neteaseAvatar);
     s.sync();
+}
+
+void AccountManager::ensureKugouDevice()
+{
+    SettingsFile s(m_configPath);
+    if (m_kugouGuid.isEmpty())
+        m_kugouGuid = s.value(QStringLiteral("Kugou"), QStringLiteral("guid")).toString();
+    if (m_kugouDfid.isEmpty())
+        m_kugouDfid = s.value(QStringLiteral("Kugou"), QStringLiteral("dfid")).toString();
+
+    bool dirty = false;
+    if (m_kugouGuid.isEmpty()) {
+        m_kugouGuid = KugouApi::randomGuid();
+        dirty = true;
+    }
+    if (m_kugouDfid.isEmpty()) {
+        // 酷狗 dfid 通常为 24 位大写字母+数字（与官方客户端一致）
+        static const char *pool = "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        QString dfid;
+        for (int i = 0; i < 24; ++i)
+            dfid.append(pool[QRandomGenerator::global()->bounded(36)]);
+        m_kugouDfid = dfid;
+        dirty = true;
+    }
+    m_kugouMid = KugouApi::kugouMidFromGuid(m_kugouGuid);
+
+    if (dirty) {
+        SettingsFile w(m_configPath);
+        w.setValue(QStringLiteral("Kugou"), QStringLiteral("guid"), m_kugouGuid);
+        w.setValue(QStringLiteral("Kugou"), QStringLiteral("dfid"), m_kugouDfid);
+        w.sync();
+    }
 }
 
 void AccountManager::persistKugou()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(QStringLiteral("Kugou"));
-    s.setValue(QStringLiteral("cookie"), m_kugouCookie);
-    s.setValue(QStringLiteral("nickname"), m_kugouNickname);
-    s.setValue(QStringLiteral("avatar"), m_kugouAvatar);
-    s.setValue(QStringLiteral("guid"), m_kugouGuid);
-    s.setValue(QStringLiteral("dfid"), m_kugouDfid);
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    s.setValue(QStringLiteral("Kugou"), QStringLiteral("cookie"), m_kugouCookie);
+    s.setValue(QStringLiteral("Kugou"), QStringLiteral("nickname"), m_kugouNickname);
+    s.setValue(QStringLiteral("Kugou"), QStringLiteral("avatar"), m_kugouAvatar);
+    s.setValue(QStringLiteral("Kugou"), QStringLiteral("guid"), m_kugouGuid);
+    s.setValue(QStringLiteral("Kugou"), QStringLiteral("dfid"), m_kugouDfid);
     s.sync();
 }
 
@@ -810,13 +844,11 @@ void AccountManager::loadNetease()
 {
     ensureNeteaseDeviceId(); // 身份先就绪，下面给 cookie 补 deviceId/os=pc
 
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(QStringLiteral("Netease"));
-    m_neteaseAnonymousToken = s.value(QStringLiteral("anonymousToken")).toString().trimmed();
-    m_neteaseCookie = s.value(QStringLiteral("cookie")).toString();
-    m_neteaseNickname = s.value(QStringLiteral("nickname")).toString();
-    m_neteaseAvatar = s.value(QStringLiteral("avatar")).toString();
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    m_neteaseAnonymousToken = s.value(QStringLiteral("Netease"), QStringLiteral("anonymousToken")).toString().trimmed();
+    m_neteaseCookie = s.value(QStringLiteral("Netease"), QStringLiteral("cookie")).toString();
+    m_neteaseNickname = s.value(QStringLiteral("Netease"), QStringLiteral("nickname")).toString();
+    m_neteaseAvatar = s.value(QStringLiteral("Netease"), QStringLiteral("avatar")).toString();
 
     if (m_neteaseCookie.isEmpty())
         return;
@@ -834,21 +866,16 @@ void AccountManager::loadNetease()
 
 void AccountManager::loadKugou()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup(QStringLiteral("Kugou"));
-    m_kugouCookie = s.value(QStringLiteral("cookie")).toString();
-    m_kugouNickname = s.value(QStringLiteral("nickname")).toString();
-    m_kugouAvatar = s.value(QStringLiteral("avatar")).toString();
-    m_kugouGuid = s.value(QStringLiteral("guid")).toString();
-    m_kugouDfid = s.value(QStringLiteral("dfid")).toString();
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    m_kugouCookie = s.value(QStringLiteral("Kugou"), QStringLiteral("cookie")).toString();
+    m_kugouNickname = s.value(QStringLiteral("Kugou"), QStringLiteral("nickname")).toString();
+    m_kugouAvatar = s.value(QStringLiteral("Kugou"), QStringLiteral("avatar")).toString();
+    m_kugouGuid = s.value(QStringLiteral("Kugou"), QStringLiteral("guid")).toString();
+    m_kugouDfid = s.value(QStringLiteral("Kugou"), QStringLiteral("dfid")).toString();
 
     if (m_kugouCookie.isEmpty())
         return;
-    if (!m_kugouGuid.isEmpty())
-        m_kugouMid = KugouApi::kugouMidFromGuid(m_kugouGuid);
-    if (m_kugouDfid.isEmpty())
-        m_kugouDfid = QStringLiteral("-");
+    ensureKugouDevice();
     m_kugouLoggedIn = true;
 }
 
@@ -873,60 +900,119 @@ void AccountManager::browserGet(const QUrl &url, const QByteArray &cookie,
 
 void AccountManager::startSpotifyBrowserLogin()
 {
-    m_spotifyLoginMessage = "浏览器已打开，登录后复制含 sp_dc 的 Cookie";
+    m_spotifyLoginMessage = QStringLiteral("已打开浏览器：登录后在开发者工具 → Application → Cookies "
+                                           "复制 sp_dc，粘贴到下方输入框");
     emit spotifyLoginChanged();
     QDesktopServices::openUrl(QUrl("https://accounts.spotify.com/en/login"));
 }
 
 void AccountManager::loginSpotifyWithCookie(const QString &input)
 {
-    const QString text = input.trimmed();
+    QString text = input.trimmed();
+    if (text.startsWith(QLatin1String("Cookie:"), Qt::CaseInsensitive))
+        text = text.mid(7).trimmed();
     if (text.isEmpty()) {
-        m_spotifyLoginMessage = "请先粘贴浏览器 Cookie";
+        m_spotifyLoginMessage = QStringLiteral("请先粘贴 sp_dc 或完整 Cookie");
         emit spotifyLoginChanged();
         return;
     }
-    m_spotifyLoginMessage = "正在验证 Spotify 账号…";
-    emit spotifyLoginChanged();
 
-    if (!text.contains("sp_dc") && !text.contains(';')) {
-        validateSpotifyToken(text, QString());
+    // 三种输入：完整 Cookie / 纯 sp_dc 值 / 已有 access token
+    const QRegularExpression spDcPattern(QStringLiteral("sp_dc=([^;\\s]+)"));
+    if (text.contains(QLatin1Char(';')) || spDcPattern.match(text).hasMatch()) {
+        m_spotifyCookie = text;
+    } else if (text.startsWith(QLatin1String("BQ"))) {
+        m_spotifyLoginMessage = QStringLiteral("正在验证 Spotify 账号…");
+        emit spotifyLoginChanged();
+        validateSpotifyToken(text, m_spotifyCookie);
         return;
+    } else {
+        m_spotifyCookie = QStringLiteral("sp_dc=") + text;
     }
 
-    const QUrl url("https://open.spotify.com/get_access_token?reason=transport&productType=web_player");
-    browserGet(url, text.toUtf8(), {{"Origin", "https://open.spotify.com"}, {"Referer", "https://open.spotify.com/"}},
-               [this, text](int status, const QByteArray &body) {
-        const QString token = QJsonDocument::fromJson(body).object().value("accessToken").toString();
-        if (status != 200 || token.isEmpty()) {
-            m_spotifyLoginMessage = "Spotify 验证失败，Cookie 可能已失效";
+    m_spotifyLoginMessage = QStringLiteral("正在验证 Spotify 账号…");
+    emit spotifyLoginChanged();
+    refreshSpotifyToken();
+}
+
+// sp_dc 长期有效，access token 只有约 1 小时：只存 Cookie，凭证过期就换新的
+void AccountManager::refreshSpotifyToken()
+{
+    if (m_spotifyCookie.isEmpty()) {
+        m_spotifyLoginMessage = QStringLiteral("缺少 sp_dc，请重新粘贴浏览器 Cookie");
+        emit spotifyLoginChanged();
+        return;
+    }
+    const QUrl url(QStringLiteral("https://open.spotify.com/get_access_token"
+                                  "?reason=transport&productType=web_player"));
+    browserGet(url, m_spotifyCookie.toUtf8(),
+               {{"Accept", "application/json"},
+                {"app-platform", "WebPlayer"},
+                {"spotify-app-version", "1.2.62.396.g0f4c1e6f"}},
+               [this](int status, const QByteArray &body) {
+        if (status == 0) {
+            m_spotifyLoginMessage = QStringLiteral("无法连接 Spotify，请检查网络或代理");
             emit spotifyLoginChanged();
             return;
         }
-        validateSpotifyToken(token, text);
+        const QJsonObject object = QJsonDocument::fromJson(body).object();
+        const QString token = object.value("accessToken").toString();
+        if (status != 200 || token.isEmpty()) {
+            m_spotifyLoginMessage = status == 401 || status == 403
+                                        ? QStringLiteral("Cookie 已失效，请重新登录 Spotify")
+                                        : QStringLiteral("获取 Spotify 凭证失败（HTTP %1）").arg(status);
+            emit spotifyLoginChanged();
+            return;
+        }
+        if (object.value("isAnonymous").toBool()) {
+            m_spotifyLoginMessage = QStringLiteral("Cookie 无效：拿到的是匿名凭证，请确认复制的是已登录账号的 sp_dc");
+            emit spotifyLoginChanged();
+            return;
+        }
+        validateSpotifyToken(token, m_spotifyCookie);
     });
 }
 
 void AccountManager::validateSpotifyToken(const QString &token, const QString &cookie)
 {
-    browserGet(QUrl("https://api.spotify.com/v1/me"), {}, {{"Authorization", "Bearer " + token.toUtf8()},
-                                                         {"Origin", "https://open.spotify.com"}},
+    browserGet(QUrl(QStringLiteral("https://api.spotify.com/v1/me")), {},
+               {{"Authorization", "Bearer " + token.toUtf8()},
+                {"Accept", "application/json"}},
                [this, token, cookie](int status, const QByteArray &body) {
+        if (status == 0) {
+            m_spotifyLoginMessage = QStringLiteral("无法连接 Spotify，请检查网络或代理");
+            emit spotifyLoginChanged();
+            return;
+        }
         if (status != 200) {
-            m_spotifyLoginMessage = "Spotify 登录失败，账号信息不可用";
+            qWarning().noquote() << QStringLiteral("[spotify] /v1/me 失败 HTTP %1 %2")
+                                        .arg(status)
+                                        .arg(QString::fromUtf8(body.left(200)));
+            m_spotifyLoginMessage = status == 401 || status == 403
+                                        ? QStringLiteral("Spotify 凭证被拒绝，请重新登录")
+                                        : QStringLiteral("获取 Spotify 账号信息失败（HTTP %1）").arg(status);
             emit spotifyLoginChanged();
             return;
         }
         const QJsonObject object = QJsonDocument::fromJson(body).object();
+        if (object.value("id").toString().isEmpty()) {
+            m_spotifyLoginMessage = QStringLiteral("Spotify 返回的账号信息不可用");
+            emit spotifyLoginChanged();
+            return;
+        }
         const QJsonArray images = object.value("images").toArray();
         m_spotifyToken = token;
-        if (!cookie.isEmpty()) m_spotifyCookie = cookie;
+        if (!cookie.isEmpty())
+            m_spotifyCookie = cookie;
         m_spotifyNickname = object.value("display_name").toString();
-        if (m_spotifyNickname.isEmpty()) m_spotifyNickname = object.value("id").toString();
-        m_spotifyAvatar = images.isEmpty() ? QString() : images.first().toObject().value("url").toString();
+        if (m_spotifyNickname.isEmpty())
+            m_spotifyNickname = object.value("id").toString();
+        m_spotifyAvatar = images.isEmpty() ? QString()
+                                           : images.first().toObject().value("url").toString();
         m_spotifyLoggedIn = true;
-        m_spotifyLoginMessage = "Spotify 登录成功";
+        m_spotifyLoginMessage = QStringLiteral("Spotify 登录成功");
         persistSpotify();
+        m_spotifyTokenTimer->start();
         emit spotifyLoginChanged();
         emit message(QStringLiteral("Spotify 账号登录成功"), 1);
     });
@@ -934,6 +1020,7 @@ void AccountManager::validateSpotifyToken(const QString &token, const QString &c
 
 void AccountManager::logoutSpotify()
 {
+    m_spotifyTokenTimer->stop();
     m_spotifyLoggedIn = false;
     m_spotifyCookie.clear();
     m_spotifyToken.clear();
@@ -1050,52 +1137,401 @@ void AccountManager::logoutApple()
 
 void AccountManager::persistSpotify()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup("Spotify");
-    s.setValue("cookie", m_spotifyCookie);
-    s.setValue("token", m_spotifyToken);
-    s.setValue("nickname", m_spotifyNickname);
-    s.setValue("avatar", m_spotifyAvatar);
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    s.setValue("Spotify", "cookie", m_spotifyCookie);
+    s.setValue("Spotify", "token", m_spotifyToken);
+    s.setValue("Spotify", "nickname", m_spotifyNickname);
+    s.setValue("Spotify", "avatar", m_spotifyAvatar);
     s.sync();
 }
 
 void AccountManager::persistApple()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup("AppleMusic");
-    s.setValue("userToken", m_appleUserToken);
-    s.setValue("developerToken", m_appleDeveloperToken);
-    s.setValue("nickname", m_appleNickname);
-    s.setValue("avatar", m_appleAvatar);
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    s.setValue("AppleMusic", "userToken", m_appleUserToken);
+    s.setValue("AppleMusic", "developerToken", m_appleDeveloperToken);
+    s.setValue("AppleMusic", "nickname", m_appleNickname);
+    s.setValue("AppleMusic", "avatar", m_appleAvatar);
     s.sync();
 }
 
 void AccountManager::loadSpotify()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup("Spotify");
-    m_spotifyCookie = s.value("cookie").toString();
-    m_spotifyToken = s.value("token").toString();
-    m_spotifyNickname = s.value("nickname").toString();
-    m_spotifyAvatar = s.value("avatar").toString();
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    m_spotifyCookie = s.value("Spotify", "cookie").toString();
+    m_spotifyToken = s.value("Spotify", "token").toString();
+    m_spotifyNickname = s.value("Spotify", "nickname").toString();
+    m_spotifyAvatar = s.value("Spotify", "avatar").toString();
     m_spotifyLoggedIn = !m_spotifyCookie.isEmpty() || !m_spotifyToken.isEmpty();
     if (m_spotifyLoggedIn && m_spotifyNickname.isEmpty()) m_spotifyNickname = "Spotify 用户";
+    if (!m_spotifyCookie.isEmpty()) {
+        m_spotifyTokenTimer->start();
+        QTimer::singleShot(0, this, &AccountManager::refreshSpotifyToken);
+    }
 }
 
 void AccountManager::loadApple()
 {
-    QSettings s(m_configPath, QSettings::IniFormat);
-    s.beginGroup("AppleMusic");
-    m_appleUserToken = s.value("userToken").toString();
-    m_appleDeveloperToken = s.value("developerToken").toString();
-    m_appleNickname = s.value("nickname").toString();
-    m_appleAvatar = s.value("avatar").toString();
-    s.endGroup();
+    SettingsFile s(m_configPath);
+    m_appleUserToken = s.value("AppleMusic", "userToken").toString();
+    m_appleDeveloperToken = s.value("AppleMusic", "developerToken").toString();
+    m_appleNickname = s.value("AppleMusic", "nickname").toString();
+    m_appleAvatar = s.value("AppleMusic", "avatar").toString();
     m_appleLoggedIn = !m_appleUserToken.isEmpty() && !m_appleDeveloperToken.isEmpty();
     if (m_appleLoggedIn && m_appleNickname.isEmpty()) m_appleNickname = "Apple Music 用户";
+}
+
+void AccountManager::setBilibiliQr(int state, const QString &msg, const QString &qrText)
+{
+    m_bilibiliQrState = state;
+    m_bilibiliQrMessage = msg;
+    if (!qrText.isNull())
+        m_bilibiliQrText = qrText;
+    emit bilibiliQrChanged();
+}
+
+void AccountManager::startBilibiliQrLogin()
+{
+    m_bilibiliPollTimer->stop();
+    m_bilibiliKey.clear();
+    m_bilibiliQrText.clear();
+    setBilibiliQr(QrWaiting, QStringLiteral("正在获取二维码…"));
+    browserGet(QUrl("https://passport.bilibili.com/x/passport-login/web/qrcode/generate"),
+               {}, {{"Referer", "https://www.bilibili.com/"}},
+               [this](int, const QByteArray &body) {
+                   const QJsonObject data = QJsonDocument::fromJson(body).object().value("data").toObject();
+                   const QString key = data.value("qrcode_key").toString();
+                   const QString url = data.value("url").toString();
+                   if (key.isEmpty() || url.isEmpty()) {
+                       setBilibiliQr(QrError, QStringLiteral("获取二维码失败"));
+                       return;
+                   }
+                   m_bilibiliKey = key;
+                   setBilibiliQr(QrWaiting, QStringLiteral("请使用哔哩哔哩 App 扫码"), url);
+                   m_bilibiliPollTimer->start();
+               });
+}
+
+void AccountManager::cancelBilibiliQrLogin()
+{
+    m_bilibiliPollTimer->stop();
+    m_bilibiliKey.clear();
+}
+
+void AccountManager::pollBilibili()
+{
+    if (m_bilibiliKey.isEmpty())
+        return;
+    QNetworkRequest request(QUrl(QStringLiteral(
+        "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=%1&source=main-fe-header")
+        .arg(m_bilibiliKey)));
+    request.setRawHeader("User-Agent", kUa);
+    request.setRawHeader("Referer", "https://www.bilibili.com/");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = m_nam->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply] { onBilibiliPoll(reply); });
+}
+
+void AccountManager::onBilibiliPoll(QNetworkReply *reply)
+{
+    reply->deleteLater();
+    if (reply->error() != QNetworkReply::NoError) {
+        m_bilibiliPollTimer->stop();
+        setBilibiliQr(QrError, QStringLiteral("网络错误：%1").arg(reply->errorString()));
+        return;
+    }
+    const QJsonObject data = QJsonDocument::fromJson(reply->readAll()).object().value("data").toObject();
+    const int code = data.value("code").toInt();
+    if (code == 0) {
+        m_bilibiliPollTimer->stop();
+        m_bilibiliKey.clear();
+        QMap<QString, QString> cookies;
+        const auto headers = reply->rawHeaderPairs();
+        for (const auto &header : headers) {
+            if (header.first.compare("Set-Cookie", Qt::CaseInsensitive) != 0)
+                continue;
+            const QByteArray line = header.second;
+            const QByteArray pair = line.left(line.indexOf(';') < 0 ? line.size() : line.indexOf(';'));
+            const QByteArray name = pair.left(pair.indexOf('='));
+            if (name == "SESSDATA" || name == "bili_jct" || name == "DedeUserID"
+                || name == "DedeUserID__ckMd5" || name == "sid")
+                cookies.insert(QString::fromUtf8(name), QString::fromUtf8(pair));
+        }
+        // 部分端只在回调 url 里带回 DedeUserID / bili_jct
+        const QUrlQuery query(QUrl(data.value("url").toString()).query());
+        for (const char *key : {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"}) {
+            const QString name = QLatin1String(key);
+            if (!cookies.contains(name) && query.hasQueryItem(name))
+                cookies.insert(name, QStringLiteral("%1=%2").arg(name, query.queryItemValue(name)));
+        }
+        if (cookies.isEmpty()) {
+            setBilibiliQr(QrError, QStringLiteral("登录成功但未取到 Cookie"));
+            return;
+        }
+        setBilibiliQr(QrSuccess, QStringLiteral("登录成功"));
+        validateBilibiliCookie(QStringList(cookies.values()).join(QStringLiteral("; ")));
+        return;
+    }
+    switch (code) {
+    case 86101: setBilibiliQr(QrWaiting, QStringLiteral("等待扫码…")); break;
+    case 86090: setBilibiliQr(QrScanned, QStringLiteral("已扫码，请在手机上确认")); break;
+    case 86038:
+        m_bilibiliPollTimer->stop();
+        m_bilibiliKey.clear();
+        setBilibiliQr(QrExpired, QStringLiteral("二维码已过期，请重新获取"));
+        break;
+    default:
+        m_bilibiliPollTimer->stop();
+        setBilibiliQr(QrError, QStringLiteral("登录失败（%1）").arg(code));
+        break;
+    }
+}
+
+void AccountManager::validateBilibiliCookie(const QString &cookie)
+{
+    const QString text = cookie.trimmed();
+    if (text.isEmpty())
+        return;
+    browserGet(QUrl("https://api.bilibili.com/x/web-interface/nav"), text.toUtf8(),
+               {{"Referer", "https://www.bilibili.com/"}},
+               [this, text](int, const QByteArray &body) {
+                   const QJsonObject data = QJsonDocument::fromJson(body).object().value("data").toObject();
+                   if (!data.value("isLogin").toBool()) {
+                       m_bilibiliLoggedIn = false;
+                       m_bilibiliNickname.clear();
+                       m_bilibiliAvatar.clear();
+                       setBilibiliQr(QrError, QStringLiteral("Cookie 无效或已过期"));
+                       emit bilibiliLoginChanged();
+                       return;
+                   }
+                   m_bilibiliCookie = text;
+                   m_bilibiliLoggedIn = true;
+                   m_bilibiliNickname = data.value("uname").toString();
+                   m_bilibiliAvatar = data.value("face").toString();
+                   persistBilibili();
+                   setBilibiliQr(QrSuccess, QStringLiteral("登录成功"));
+                   emit bilibiliLoginChanged();
+               });
+}
+
+void AccountManager::loginBilibiliWithCookie(const QString &cookie)
+{
+    m_bilibiliPollTimer->stop();
+    m_bilibiliKey.clear();
+    if (cookie.trimmed().isEmpty()) {
+        setBilibiliQr(QrError, QStringLiteral("请先粘贴 Cookie"));
+        return;
+    }
+    setBilibiliQr(QrWaiting, QStringLiteral("正在验证 Cookie…"));
+    validateBilibiliCookie(cookie);
+}
+
+void AccountManager::logoutBilibili()
+{
+    m_bilibiliPollTimer->stop();
+    m_bilibiliKey.clear();
+    m_bilibiliLoggedIn = false;
+    m_bilibiliCookie.clear();
+    m_bilibiliNickname.clear();
+    m_bilibiliAvatar.clear();
+    clearLoginSettings(QStringLiteral("Bilibili"));
+    setBilibiliQr(QrWaiting, QStringLiteral("已退出登录"));
+    emit bilibiliLoginChanged();
+}
+
+void AccountManager::persistBilibili()
+{
+    SettingsFile s(m_configPath);
+    s.setValue("Bilibili", "cookie", m_bilibiliCookie);
+    s.setValue("Bilibili", "nickname", m_bilibiliNickname);
+    s.setValue("Bilibili", "avatar", m_bilibiliAvatar);
+    s.sync();
+}
+
+void AccountManager::loadBilibili()
+{
+    SettingsFile s(m_configPath);
+    m_bilibiliCookie = s.value("Bilibili", "cookie").toString();
+    m_bilibiliNickname = s.value("Bilibili", "nickname").toString();
+    m_bilibiliAvatar = s.value("Bilibili", "avatar").toString();
+    m_bilibiliLoggedIn = !m_bilibiliCookie.isEmpty();
+    if (m_bilibiliLoggedIn && m_bilibiliNickname.isEmpty())
+        m_bilibiliNickname = QStringLiteral("哔哩哔哩用户");
+}
+
+void AccountManager::loginQQWithCookie(const QString &cookie)
+{
+    const QString text = cookie.trimmed();
+    const QString uin = QQMusicApi::uinOf(text);
+    if (text.isEmpty() || uin.isEmpty()
+        || (!text.contains("qqmusic_key") && !text.contains("qm_keyst"))) {
+        m_qqLoginMessage = QStringLiteral("Cookie 需要包含 uin 和 qqmusic_key");
+        emit qqLoginChanged();
+        return;
+    }
+    m_qqCookie = text;
+    m_qqUin = uin;
+    m_qqLoggedIn = true;
+    if (m_qqNickname.isEmpty())
+        m_qqNickname = QStringLiteral("QQ 音乐用户");
+    m_qqLoginMessage = QStringLiteral("已保存 QQ 音乐登录态");
+    persistQQ();
+    emit qqLoginChanged();
+    validateQQCookie(text);
+}
+
+void AccountManager::postQQCgi(const QJsonObject &body,
+                               std::function<void(const QJsonObject &)> done)
+{
+    ApiHttp::postJson(m_nam, this, QUrl("https://u.y.qq.com/cgi-bin/musicu.fcg"),
+                      QJsonDocument(body).toJson(QJsonDocument::Compact), kUa,
+                      "https://y.qq.com/", m_qqCookie.toUtf8(), std::move(done));
+}
+
+void AccountManager::requestQQSmsCode(const QString &phone)
+{
+    const QString number = phone.trimmed();
+    if (number.isEmpty()) {
+        m_qqLoginMessage = QStringLiteral("请输入手机号");
+        emit qqLoginChanged();
+        return;
+    }
+    m_qqLoginMessage = QStringLiteral("正在发送验证码…");
+    emit qqLoginChanged();
+
+    const QJsonObject body{
+        {"comm", QJsonObject{{"ct", 24}, {"cv", 0}, {"format", "json"},
+                             {"tmeLoginMethod", 3}, {"tmeLoginType", 0}}},
+        {"req", QJsonObject{{"module", "music.login.LoginServer"},
+                            {"method", "SendPhoneAuthCode"},
+                            {"param", QJsonObject{{"tmeAppid", "qqmusic"},
+                                                  {"areaCode", "86"},
+                                                  {"phoneNo", number}}}}}};
+    postQQCgi(body, [this](const QJsonObject &json) {
+        const QJsonObject req = json.value("req").toObject();
+        const int code = req.value("code").toInt();
+        m_qqLoginMessage = code == 0 ? QStringLiteral("验证码已发送，请查收短信")
+                                     : QStringLiteral("验证码发送失败（%1）").arg(code);
+        emit qqLoginChanged();
+    });
+}
+
+void AccountManager::loginQQWithCode(const QString &phone, const QString &code)
+{
+    const QString number = phone.trimmed();
+    const QString sms = code.trimmed();
+    if (number.isEmpty() || sms.isEmpty()) {
+        m_qqLoginMessage = QStringLiteral("请输入手机号和验证码");
+        emit qqLoginChanged();
+        return;
+    }
+    m_qqLoginMessage = QStringLiteral("正在登录…");
+    emit qqLoginChanged();
+
+    const QJsonObject body{
+        {"comm", QJsonObject{{"ct", 24}, {"cv", 0}, {"format", "json"},
+                             {"tmeLoginMethod", 3}, {"tmeLoginType", 0}}},
+        {"req", QJsonObject{{"module", "music.login.LoginServer"},
+                            {"method", "Login"},
+                            {"param", QJsonObject{{"code", sms},
+                                                  {"loginMode", 1},
+                                                  {"phoneNo", number}}}}}};
+    postQQCgi(body, [this](const QJsonObject &json) {
+        const QJsonObject req = json.value("req").toObject();
+        finishQQLogin(req.value("data").toObject());
+    });
+}
+
+void AccountManager::finishQQLogin(const QJsonObject &data)
+{
+    const QString musicid = QString::number(data.value("musicid").toVariant().toLongLong());
+    const QString key = data.value("musickey").toString();
+    if (musicid.isEmpty() || key.isEmpty()) {
+        m_qqLoginMessage = QStringLiteral("登录失败，请重试");
+        emit qqLoginChanged();
+        return;
+    }
+    m_qqCookie = QStringLiteral("uin=%1; qqmusic_key=%2").arg(musicid, key);
+    m_qqUin = musicid;
+    m_qqEuIn = data.value("encryptUin").toString();
+    const QString nick = data.value("nick").toString();
+    if (!nick.isEmpty())
+        m_qqNickname = nick;
+    if (m_qqNickname.isEmpty())
+        m_qqNickname = QStringLiteral("QQ 音乐用户");
+    m_qqAvatar = data.value("avatarUrl").toString();
+    m_qqLoggedIn = true;
+    m_qqLoginMessage = QStringLiteral("已保存 QQ 音乐登录态");
+    persistQQ();
+    emit qqLoginChanged();
+    validateQQCookie(m_qqCookie);
+}
+
+void AccountManager::validateQQCookie(const QString &cookie)
+{
+    if (m_qqUin.isEmpty())
+        return;
+    const QJsonObject body{
+        {"comm", QJsonObject{{"ct", 24}, {"cv", 0}, {"uin", m_qqUin}}},
+        {"req", QJsonObject{{"module", "music.UserInfo.userInfo"},
+                            {"method", "GetUserInfo"},
+                            {"param", QJsonObject{{"uin", m_qqUin}}}}}};
+    postQQCgi(body, [this](const QJsonObject &json) {
+        const QJsonObject req = json.value("req").toObject();
+        if (json.value("code").toInt() != 0 || req.value("code").toInt() != 0)
+            return;
+        const QJsonObject data = req.value("data").toObject();
+        const QString nick = data.value("nick").toString(data.value("nickname").toString());
+        const QString avatar = data.value("headpic").toString(data.value("avatar").toString());
+        if (!nick.isEmpty())
+            m_qqNickname = nick;
+        if (!avatar.isEmpty())
+            m_qqAvatar = avatar;
+        if (m_qqLoggedIn) {
+            m_qqLoginMessage = QStringLiteral("QQ 音乐已登录");
+            persistQQ();
+            emit qqLoginChanged();
+        }
+    });
+}
+
+void AccountManager::logoutQQ()
+{
+    m_qqLoggedIn = false;
+    m_qqCookie.clear();
+    m_qqNickname.clear();
+    m_qqAvatar.clear();
+    m_qqUin.clear();
+    m_qqLoginMessage = QStringLiteral("已退出登录");
+    clearLoginSettings(QStringLiteral("QQMusic"));
+    emit qqLoginChanged();
+}
+
+void AccountManager::persistQQ()
+{
+    SettingsFile s(m_configPath);
+    s.setValue("QQMusic", "cookie", m_qqCookie);
+    s.setValue("QQMusic", "nickname", m_qqNickname);
+    s.setValue("QQMusic", "avatar", m_qqAvatar);
+    s.setValue("QQMusic", "uin", m_qqUin);
+    s.setValue("QQMusic", "euin", m_qqEuIn);
+    s.sync();
+}
+
+void AccountManager::loadQQ()
+{
+    SettingsFile s(m_configPath);
+    m_qqCookie = s.value("QQMusic", "cookie").toString();
+    m_qqNickname = s.value("QQMusic", "nickname").toString();
+    m_qqAvatar = s.value("QQMusic", "avatar").toString();
+    m_qqUin = s.value("QQMusic", "uin").toString();
+    m_qqEuIn = s.value("QQMusic", "euin").toString();
+    if (m_qqUin.isEmpty())
+        m_qqUin = QQMusicApi::uinOf(m_qqCookie);
+    m_qqLoggedIn = !m_qqCookie.isEmpty() && !m_qqUin.isEmpty();
+    if (m_qqLoggedIn && m_qqNickname.isEmpty())
+        m_qqNickname = QStringLiteral("QQ 音乐用户");
 }
 
 void AccountManager::loadPersisted()
@@ -1104,6 +1540,14 @@ void AccountManager::loadPersisted()
     loadKugou();
     loadSpotify();
     loadApple();
+    loadBilibili();
+    loadQQ();
+    qInfo().noquote() << QStringLiteral("[account] 恢复登录态 网易云:%1 酷狗:%2 哔哩:%3 QQ:%4 Spotify:%5")
+                             .arg(m_neteaseLoggedIn ? QStringLiteral("是") : QStringLiteral("否"))
+                             .arg(m_kugouLoggedIn ? QStringLiteral("是") : QStringLiteral("否"))
+                             .arg(m_bilibiliLoggedIn ? QStringLiteral("是") : QStringLiteral("否"))
+                             .arg(m_qqLoggedIn ? QStringLiteral("是") : QStringLiteral("否"))
+                             .arg(m_spotifyLoggedIn ? QStringLiteral("是") : QStringLiteral("否"));
 }
 
 // 浏览器登录 Cookie 回填（内嵌 WebView 登录完成后调用）
@@ -1132,6 +1576,7 @@ void AccountManager::setKugouBrowserCookie(const QString &cookie, const QString 
     if (cookie.trimmed().isEmpty())
         return;
     m_kugouCookie = cookie.trimmed();
+    ensureKugouDevice();
     m_kugouNickname = nickname.trimmed().isEmpty() ? QStringLiteral("酷狗音乐用户")
                                                    : nickname.trimmed();
     m_kugouAvatar = avatar.trimmed();

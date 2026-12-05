@@ -5,7 +5,6 @@
 // 收藏 / 加入播放列表 / 下一首 / 下载 / 信息弹窗在此内部完成，页面只接 onClicked 与 onEnded。
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
 import QtQuick.Effects
 import QueMusic 1.0
 
@@ -22,6 +21,7 @@ ListView {
     // Set 只在选择态变化时重建一次；delegate 的 color 绑定只做 O(1) 查询。
     readonly property var selectedSet: new Set(selectedIndices)
     property bool isList: false
+    property bool rowActions: true   // 行尾收藏/加入列表按钮（MV 行关闭）
     property int artistX: width / 2 - 32
     property int toolX: width - 210
     property string toolText0: "\uf095"  // 行尾按钮：加入播放列表 / 歌单信息
@@ -53,16 +53,16 @@ ListView {
         if (atYEnd && !MusicApi.loadState && count !== 0) ended();
     }
 
-    // 行取值：在线模型用 hash/title/artist，收藏模型用 id/favId/…
+    // 行取值：先认在线模型的 hash，再认本地模型的 songId / path / fileUrl
     function itemAt(i: int): var { return view.model && i >= 0 ? view.model.get(i) : null }
     function keyOf(it: var): string {
-        return it ? (it.hash || it.favId || it.path || it.fileUrl || it.id || "") : ""
+        return it ? (it.hash || it.songId || it.path || it.fileUrl || it.id || "") : ""
     }
     function titleOf(it: var): string { return it ? (it.title || it.name || "") : "" }
-    function artistOf(it: var): string { return it ? (it.artist || it.singer || "") : "" }
+    function artistOf(it: var): string { return it ? (it.artist || "") : "" }
     function coverOf(it: var): string {
         const s = it && it.cover ? String(it.cover).replace("{size}", "256") : ""
-        return s !== "" ? s : "qrc:/QueMusic/resources/app/musicpic.png"
+        return s
     }
     // 源：模型未给出时按 key 推断，本地路径记为 -1
     function sourceOf(it: var): var {
@@ -97,12 +97,12 @@ ListView {
         const it = itemAt(i)
         const key = keyOf(it)
         if (!key) return
-        const row = { name: titleOf(it), path: key, songer: artistOf(it), source: sourceOf(it) }
+        const row = { name: titleOf(it), path: key, artist: artistOf(it), source: sourceOf(it) }
         if (next) {
-            Playback.playNext(row.name, row.path, row.songer, row.source)
+            Playback.playNext(row.name, row.path, row.artist, row.source)
             Options.warned("已设为下一首播放", 1)
         } else {
-            Options.warned(Playback.enqueue(row.name, row.path, row.songer, row.source) ? "已加入播放列表" : "已在播放列表中", 1)
+            Options.warned(Playback.enqueue(row.name, row.path, row.artist, row.source) ? "已加入播放列表" : "已在播放列表中", 1)
         }
     }
     function download(i: int): void {
@@ -155,68 +155,10 @@ ListView {
             font.pixelSize: Style.text
         }
     }
-    Menu {
+    QMenu {
         id: menu
-        title: "Menu"
-        parent: Overlay.overlay
-        property int index
-        readonly property int displayIndex: visible ? index : -1
-
-        background: Rectangle {
-            implicitWidth: 160
-            implicitHeight: 40
-            color: Theme.primaryColor
-            radius: Style.labelRadius
-            RectangularShadow {
-                anchors.fill: parent
-                z: -1
-                offset.x: 0
-                offset.y: 5
-                radius: parent.radius
-                blur: 20
-                spread: 0
-                color: Theme.shadowColor
-            }
-        }
-
-        Instantiator {
-            model: view.menuModel
-            onObjectAdded: (i, obj) => menu.insertItem(i, obj)
-            onObjectRemoved: (i, obj) => menu.removeItem(obj)
-            delegate: MenuItem {
-                id: menuItem
-                required property string modelData
-                required property int index
-                background: Rectangle {
-                    implicitWidth: 146
-                    implicitHeight: 36
-                    x: 2
-                    y: 2
-                    radius: Style.labelRadius - 2
-                    width: menuItem.width - 4
-                    height: menuItem.height - 4
-                    color: menuItem.hovered ? Theme.hoverColor : "transparent"
-                    Behavior on color { ColorAnimation { duration: 80 } }
-                }
-                text: modelData
-                contentItem: Text {
-                    text: menuItem.text
-                    color: Theme.fontColor
-                    font.pixelSize: Style.textmain
-                    verticalAlignment: Text.AlignVCenter
-                    leftPadding: 12
-                    elide: Text.ElideRight
-                }
-                onTriggered: view.runMenuAction(index)
-            }
-        }
-
-        enter: Transition {
-            NumberAnimation { property: "opacity"; duration: 160; from: 0; to: 1 }
-        }
-        exit: Transition {
-            NumberAnimation { property: "opacity"; duration: 120; to: 0 }
-        }
+        model: view.menuModel
+        onClicked: (i) => view.runMenuAction(i)
     }
 
     // 收藏结果由模型回执：成功才提示已收藏，失败直接把原因显示出来
@@ -229,7 +171,7 @@ ListView {
         function onErrorOccurred(message: string): void { Options.warned(message, 0) }
     }
 
-    ScrollBar.vertical: ScrollBar {
+    QScrollBar.vertical: QScrollBar {
         id: viewBar
         parent: view
         anchors.top: view.top
@@ -241,7 +183,7 @@ ListView {
     }
     WheelHandler {
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-        readonly property real wheelHeightCount: Application.styleHints.wheelScrollLines * 0.25
+        readonly property real wheelHeightCount: Theme.wheelStep
         readonly property int scrollBottom: view.contentHeight - view.height + view.bottomMargin + view.originY
         onWheel: (event) => {
             listViewAnime.running = false;
@@ -348,13 +290,13 @@ ListView {
 
         readonly property string rowKey: {
             const m = listDel.model
-            return m ? (m.hash || m.favId || m.path || m.fileUrl || m.id || "") : ""
+            return m ? (m.hash || m.songId || m.path || m.fileUrl || m.id || "") : ""
         }
         readonly property int paytype: listDel.model && listDel.model.paytype !== undefined
                                        ? listDel.model.paytype : 0
         readonly property string displayCover: listDel.cover
             ? listDel.cover.replace("{size}", "64")
-            : "qrc:/QueMusic/resources/app/musicpic.png"
+            : ""
 
         readonly property bool isFav: {
             view.favModel.favoriteRevision
@@ -377,7 +319,10 @@ ListView {
         ListView.onPooled: { listDel.transY = 0; listDel.opacity = 1; }
 
         MultiEffect {
-            source: Image {
+            source: image.status === Image.Ready ? image : Options.musicpic
+
+            Image {
+                id: image
                 source: listDel.displayCover
                 width: 44
                 height: 44
@@ -446,72 +391,72 @@ ListView {
             anchors.verticalCenter: parent.verticalCenter
             horizontalAlignment: Text.AlignHCenter
         }
-
-        MouseArea {
-            id: listArea
+        Rectangle {
             width: listDel.width
             height: 60
-            hoverEnabled: true
-            acceptedButtons: Qt.LeftButton | Qt.RightButton
-            onClicked: (mouse) => {
-                if (mouse.button === Qt.LeftButton) {
-                    view.clicked(listDel.index);
-                } else {
-                    menu.index = listDel.index;
-                    view.menu.popup();
-                }
-                forceActiveFocus();
-            }
-            Rectangle {
-                width: listDel.width
-                height: 60
-                radius: Style.labelRadius
-                color: Theme.hoverColor
-                opacity: listArea.containsMouse || menu.displayIndex === listDel.index ? 1 : 0
-                Behavior on opacity { NumberAnimation { duration: 128; easing.type: Easing.OutCubic } }
-                SButton {
-                    iconCharacter: "\uf050"
-                    x: view.toolX
-                    y: 12
-                    width: 36
-                    height: 36
-                    radius: 18
-                    buttonColor: "transparent"
-                    hoverColor: Theme.hoverColor
-                    shadowEnabled: false
-                    tipText: "更多"
-                    onClicked: {
-                        menu.index = listDel.index
-                        view.menu.popup()
+            radius: Style.labelRadius
+            color: Theme.hoverColor
+            opacity: hoverArea.hovered || menu.displayIndex === listDel.index ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: 128; easing.type: Easing.OutCubic } }
+            TapHandler {
+                gesturePolicy: TapHandler.WithinBounds
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onTapped: (a, button) => {
+                    if (button === Qt.RightButton) {
+                        menu.index = listDel.index;
+                        view.menu.popup();
+                    } else {
+                        view.clicked(listDel.index);
                     }
+                    listDel.forceActiveFocus();
                 }
-                SButton {
-                    iconCharacter: view.toolText1 // 图标固定
-                    iconColor: listDel.isFav ? Theme.themeColor : Theme.textColor
-                    x: view.toolX + 38
-                    y: 12
-                    width: 36
-                    height: 36
-                    radius: 18
-                    buttonColor: "transparent"
-                    hoverColor: Theme.hoverColor
-                    shadowEnabled: false
-                    tipText: "收藏"
-                    onClicked: view.toggleFavorite(listDel.index)
+            }
+            HoverHandler {
+                id: hoverArea
+            }
+
+            SButton {
+                visible: view.rowActions
+                iconCharacter: "\uf050"
+                x: view.toolX
+                y: 12
+                width: 36
+                height: 36
+                radius: 18
+                buttonColor: "transparent"
+                hoverColor: Theme.hoverColor
+                tipText: "更多"
+                onClicked: {
+                    menu.index = listDel.index
+                    view.menu.popup()
                 }
-                SButton {
-                    iconCharacter: view.toolText0
-                    x: view.toolX + 76
-                    y: 12
-                    width: 36
-                    height: 36
-                    radius: 18
-                    buttonColor: "transparent"
-                    hoverColor: Theme.hoverColor
-                    shadowEnabled: false
-                    tipText: view.isList ? "歌单信息" : "加入播放列表"
-                    onClicked: view.runToolAction(listDel.index, 0)
-                }
+            }
+            SButton {
+                visible: view.rowActions
+                iconCharacter: view.toolText1 // 图标固定
+                iconColor: listDel.isFav ? Theme.themeColor : Theme.textColor
+                x: view.toolX + 38
+                y: 12
+                width: 36
+                height: 36
+                radius: 18
+                buttonColor: "transparent"
+                hoverColor: Theme.hoverColor
+                tipText: "收藏"
+                onClicked: view.toggleFavorite(listDel.index)
+            }
+            SButton {
+                visible: view.rowActions
+                iconCharacter: view.toolText0
+                x: view.toolX + 76
+                y: 12
+                width: 36
+                height: 36
+                radius: 18
+                buttonColor: "transparent"
+                hoverColor: Theme.hoverColor
+                tipText: view.isList ? "歌单信息" : "加入播放列表"
+                onClicked: view.runToolAction(listDel.index, 0)
             }
         }
     }

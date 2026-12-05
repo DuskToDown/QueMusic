@@ -65,6 +65,11 @@ dist/
 *.msix
 *.msixupload
 
+# --- macOS 图标中间产物（workflow 每次重新生成） ---
+resources/app/icon.icns
+icon.iconset/
+icon-macos-*.png
+
 # --- Linux 打包中间产物 ---
 AppDir/
 squashfs-root/
@@ -80,3 +85,6 @@ __pycache__/
 # 例外必须排在上面 "*.a" 规则之后（git 忽略规则顺序敏感）。
 !ffmpeg/lib/*.dll.a
 
+
+# 插件市场构建产物
+tools/market/out/

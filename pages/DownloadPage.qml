@@ -3,7 +3,7 @@
 //
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
+
 import QueMusic 1.0
 
 Item {
@@ -176,7 +176,7 @@ Item {
                 clip: true
                 spacing: 4
                 reuseItems: true
-                ScrollBar.vertical: ScrollBar {
+                QScrollBar.vertical: QScrollBar {
                     parent: activeList
                     anchors.top: activeList.top
                     anchors.right: activeList.right
@@ -375,7 +375,6 @@ Item {
                                 radius: 36
                                 buttonColor: "transparent"
                                 hoverColor: Theme.hoverColor
-                                shadowEnabled: false
                                 onClicked: MusicApi.downloader.removeTask(activeDel.taskId)
                             }
                             // 重试
@@ -387,7 +386,6 @@ Item {
                                 radius: 36
                                 buttonColor: "transparent"
                                 hoverColor: Theme.hoverColor
-                                shadowEnabled: false
                                 visible: activeDel.status === 3
                                 onClicked: MusicApi.downloader.retryTask(activeDel.taskId)
                             }
@@ -448,7 +446,7 @@ Item {
                         width: 44
                         height: 44
                         radius: 10
-                        image: row.cover || "qrc:/QueMusic/resources/app/musicpic.png"
+                        image: row.cover
                     }
 
                     Text {
@@ -513,7 +511,6 @@ Item {
                                 radius: 18
                                 buttonColor: "transparent"
                                 hoverColor: Theme.hoverColor
-                                shadowEnabled: false
                                 tipText: "加入播放列表"
                                 onClicked: downloadPage.enqueueRow(row.index)
                             }
@@ -526,7 +523,6 @@ Item {
                                 radius: 18
                                 buttonColor: "transparent"
                                 hoverColor: Theme.hoverColor
-                                shadowEnabled: false
                                 tipText: "打开所在文件夹"
                                 onClicked: downloadPage.revealRow(row.index)
                             }
@@ -539,7 +535,6 @@ Item {
                                 radius: 18
                                 buttonColor: "transparent"
                                 hoverColor: "#dcff9999"
-                                shadowEnabled: false
                                 tipText: "删除文件"
                                 onClicked: downloadPage.removeRow(row.index)
                             }

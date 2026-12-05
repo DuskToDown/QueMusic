@@ -6,7 +6,7 @@ import QtQuick
 import QueMusic 1.0
 import QtCore
 import QWindowKit 1.0
-import QtQuick.Controls.Basic
+import QtQuick.Templates
 
 Window {
     id: window
@@ -18,24 +18,21 @@ Window {
     title: "QueMusic"
 
     Component.onCompleted: {
-        Options.queue = Playback.queue
-        Options.dialog = globalDialog
-        Options.desktop = desktopPlayer
-        Options.smtc = smtc
-        Options.coverHelper = Playback.coverHelper
-        Options.mainLayout = mainLayout
-        Options.getWave = getWave
-        Options.textWatch = textWatch
-        Options.picWatch = picWatch
-        Options.songInfo = songInfo
-        Options.favPicker = favPicker
-
-        Options.desktopPlayerLoader = desktopPlayerLoader
-        Options.desktopLyricsLoader = desktopLyricsLoader
-        Options.openMaxLyric = openMaxLyric
-        Options.settingOutAnime = settingOutAnime
-        Options.mainSearchInput = mainSearchInput
+        Options.dialog = globalDialog;
+        Options.desktop = desktopPlayer;
+        Options.mainLayout = mainLayout;
+        Options.getWave = getWave;
+        Options.textWatch = textWatch;
+        Options.picWatch = picWatch;
+        Options.songInfo = songInfo;
+        Options.favPicker = favPicker;
+        Options.openMaxLyric = openMaxLyric;
+        Options.settingOutAnime = settingOutAnime;
+        Options.mainSearchInput = mainSearchInput;
+        Options.musicpic = picWidget;
+        Options.mainTip = mainTip;
         windowAgent.setup(window);
+        windowAgent.setTitleBar(titleBar);
         // dark-mode / extra-margins / title-bar-height 是 Windows 专有属性
         if(!Options.isMacOS) {
             // dwm-blur acrylic-material mica mica-alt
@@ -44,29 +41,25 @@ Window {
                 windowAgent.setWindowAttribute("title-bar-height", 40);
             }
         }
-        MusicApi.songSource = Config.mainMusicSource;
-        MusicApi.downloadPath = Config.downloadFolder;
-        MusicApi.soundQuality = Config.soundQuality;
 
-        const apiCheck = MusicApi.selfCheck()
+        const apiCheck = MusicApi.selfCheck();
         if (!apiCheck.ok) {
-            console.warn("[api self-check]", JSON.stringify(apiCheck.issues))
+            console.warn("[api self-check]", JSON.stringify(apiCheck.issues));
         } else if (Config.debug) {
-            console.log("[api self-check] passed", apiCheck.passed, "checks,",
-                        apiCheck.elapsedMs, "ms")
+            console.log("[api self-check] passed", apiCheck.passed, "checks,", apiCheck.elapsedMs, "ms");
         }
-
-        if(Config.rememberWindow && Config.winW > 0) {
-            window.x = Config.winX;
-            window.y = Config.winY;
-            window.width = Config.winW;
-            window.height = Config.winH;
-        }
-
-        window.visible = true;
 
         Options.changeUi();
         Options.changeTheme();
+
+        if(Config.isFirst) {
+            // 加载欢迎界面
+            barLeftWidgets.y = -48;
+            mainLayout.visible = false;
+            settingsView.sourceComponent = null;
+            settingsView.source = "qrc:/QueMusic/layout/StartApp.qml";
+            settingsView.active = true;
+        }
 
         Qt.callLater(function() {
             Playback.coverHelper.pruneCache(Config.cacheSize);
@@ -74,17 +67,6 @@ Window {
             if(Config.autoUpdate)
                 autoUpdateTimer.start();
         });
-    }
-
-    Binding {
-        target: MusicApi
-        property: "soundQuality"
-        value: Config.soundQuality
-    }
-    Binding {
-        target: MusicApi
-        property: "downloadPath"
-        value: Config.downloadFolder
     }
 
     function silentUpdateCheck(): void {
@@ -106,7 +88,6 @@ Window {
         onTriggered: window.silentUpdateCheck()
     }
 
-
     // 标题栏是窗口拖拽区：插件挂进去的对象要标记可命中，否则点击会被拖拽吞掉
     function syncTitleBarHitTest(): void {
         const kids = barRightWidgets.children;
@@ -117,34 +98,20 @@ Window {
     function doSearch(text: string): void {
         Options.searchText = text;
         MusicApi.searchSongsResults.clear();
-        mainContent.contentIndexed(5);
-        Config.searchList = Config.searchList.filter(value => value !== text);
-        Config.searchList.splice(0, 0, text);
-        MusicApi.searchSongs(text, MusicApi.nowIndex, 1, 20);
+        mainContent.contentIndexed(6);
+        Config.searchList = [text].concat(Config.searchList.filter(value => value !== text));
+        if (Options.searchTab === 2)
+            MusicApi.searchMvs(text, 1, 20);
+        else
+            MusicApi.searchSongs(text, MusicApi.nowIndex, 1, 20);
         Options.reSearch();
         Options.exitIndex = 1;
     }
 
-    // 系统级关闭（Alt+F4、任务栏右键"关闭窗口"）与关闭按钮行为保持一致
     onClosing: (close) => {
-        if(win.closeToTray()) {
-            close.accepted = false;
-            win.hideToTray();
-            return;
-        }
-        // 未开启托盘时也要走保存与会话收尾，不能直接放行
         close.accepted = false;
-        win.toClosing();
-    }
-
-    WindowControls {
-        id: win
-        targetWindow: window
-        tray: systemTray
-        onSessionClosing: {
-            desktopLyricsLoader.active = false
-            desktopPlayerLoader.active = false
-        }
+        Playback.coverHelper.clearCache();
+        App.requestClose();
     }
 
     Shortcut {
@@ -178,15 +145,7 @@ Window {
             { k: "back",          a: function() { Playback.previous() } },
             { k: "forward",       a: function() { Playback.next(false) } },
             { k: "playList",      a: function() { playList.visible ? playList.close() : playList.open() } },
-            { k: "musicControl",  a: function() {
-                if (mainLayout.state === "") {
-                    controlMaxLoader.active = true;
-                } else {
-                    window.playermined();
-                    minedAnimation.start();
-                    mainLayout.state = "";
-                }
-            } }
+            { k: "musicControl",  a: function() { musicControlMin.centerChange() } }
         ]
         delegate: Shortcut {
             required property var modelData
@@ -212,9 +171,6 @@ Window {
         height: 60
         //color: "transparent"
         property bool toBarLyric: musicControlMax.y === 0
-
-        // 此组件创建时，将此组件与 qwindowkit 绑定，标题栏事件由此传入
-        Component.onCompleted: windowAgent.setTitleBar(titleBar);
 
         Item {
             id: appTitleBlock
@@ -248,12 +204,12 @@ Window {
                 Component.onCompleted: windowAgent.setHitTestVisible(returnButton, true);
             }
 
-            TextField {
+            QTextField {
                 id: mainSearchInput
                 x: 20
                 y: 0
                 height: 36
-                width: 160
+                width: 200
                 leftPadding: 16
                 placeholderText: "搜索"
                 color: Theme.textColor
@@ -261,6 +217,7 @@ Window {
                 verticalAlignment: Text.AlignVCenter
                 selectionColor: Theme.containColor
                 focus: false
+                rightPadding: 40
                 onReleased: searchCard.open();
                 onAccepted: {
                     if(text.trim() === "") {
@@ -272,28 +229,27 @@ Window {
                 }
                 Component.onCompleted: windowAgent.setHitTestVisible(mainSearchInput, true);
                 background: Rectangle {
-                    height: 36
-                    width: 201
                     radius: 18
                     color: Theme.primaryColor
                 }
-            }
-            SButton {
-                id: searchButton
-                width: 36
-                height: 36
-                radius: 18
-                iconCharacter: "\uf100"
-                buttonColor: "transparent"
-                onClicked: {
-                    if(mainSearchInput.text.trim() === "") {
-                        mainWarn.tiped("请输入搜索内容", 0);
-                        return;
+                SButton {
+                    id: searchButton
+                    x: 163
+                    width: 36
+                    height: 36
+                    radius: 18
+                    iconCharacter: "\uf100"
+                    buttonColor: "transparent"
+                    onClicked: {
+                        if(mainSearchInput.text.trim() === "") {
+                            mainWarn.tiped("请输入搜索内容", 0);
+                            return;
+                        }
+                        window.doSearch(mainSearchInput.text);
+                        searchCard.close();
                     }
-                    window.doSearch(mainSearchInput.text);
-                    searchCard.close();
+                    //Component.onCompleted: windowAgent.setHitTestVisible(searchButton, true);
                 }
-                Component.onCompleted: windowAgent.setHitTestVisible(searchButton, true);
             }
         }
 
@@ -306,9 +262,6 @@ Window {
             spacing: 0
             y: 10 - musicControlMax.hideHeight
             height: 40
-
-            // 扩展点：标题栏（窗口按钮之前）
-            PluginSlot { slotName: "titlebar"; target: barRightWidgets }
 
             // 全屏开关
             QWKButton {
@@ -382,7 +335,7 @@ Window {
                 id: closeButton
                 source: closeButton.hovered ? hover : unhover
                 hoverColor: "#ee4848"
-                onClicked: win.toClosing();
+                onClicked: App.requestClose()
                 Component.onCompleted: {
                     if(Options.isMacOS) {
                         visible = false;
@@ -409,11 +362,13 @@ Window {
                     sidebar.color = Style.sidebarColor ? Theme.secondaryColor : Theme.primaryColor;
                     window.color = Theme.primaryColor;
                     mainContent.color = Theme.secondaryColor;
+                    backGround.source = "";
                 } else if(Style.backmode === 1) {
                     backGround.visible = false;
                     sidebar.color = Style.sidebarColor ? Theme.blurOverlayColor : Theme.primaryBlurColor;
                     window.color = Theme.containColor;
                     mainContent.color = Theme.blurOverlayColor;
+                    backGround.source = "";
                 } else if(Style.backmode === 2) {
                     backGround.visible = true;
                     sidebar.color = Style.sidebarColor ? Theme.blurOverlayColor : Theme.primaryBlurColor;
@@ -444,7 +399,12 @@ Window {
                     sidebar.color = Theme.primaryBlurColor;
                     window.color = "transparent";
                     mainContent.color = Theme.primaryBlurColor;
-                    windowAgent.setWindowAttribute("dwm-blur", true);
+                    if(Options.isMacOS) {
+                        windowAgent.setWindowAttribute("blur-effect", "none");
+                    } else {
+                        windowAgent.setWindowAttribute("dwm-blur", true);
+                    }
+                    backGround.source = "";
                 }
             }
         }
@@ -459,7 +419,6 @@ Window {
             asynchronous: true
             //sourceSize: Qt.size(width, height)
             fillMode: Image.PreserveAspectCrop
-
         }
 
         LeftSideBar {
@@ -483,7 +442,7 @@ Window {
             property int pageHeight: height - 60
 
             // 页面顺序 = 侧边栏导航下标：首页 0 / 分类 1 / 收藏 2 / 本地 3 / 下载 4 / 搜索 5
-            property list<Component> pageItem: [homePage, playlistPage, favouritePage, filePage, downloadPage, searchPage]
+            property list<Component> pageItem: [homePage, playlistPage, favouritePage, filePage, downloadPage, accountPage, searchPage]
             property int pageIndex: 0
 
             function contentIndexed(choice: int): void {
@@ -535,6 +494,7 @@ Window {
             Component { id: favouritePage; FavouritePage {} }
             Component { id: filePage; FilePage {} }
             Component { id: downloadPage; DownloadPage {} }
+            Component { id: accountPage; AccountPage {} }
             Component { id: searchPage; SearchPage {} }
         }
 
@@ -622,10 +582,14 @@ Window {
         asynchronous: true
         visible: false
         z: 6
-        sourceComponent: SettingsView {
-            backSource: backGround.source
-            sidebarColor: sidebar.color
-            mainContentColor: mainContent.color
+        sourceComponent: setWidget
+        Component {
+            id: setWidget
+            SettingsView {
+                backSource: backGround.source
+                sidebarColor: sidebar.color
+                mainContentColor: mainContent.color
+            }
         }
         opacity: visible ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
@@ -633,6 +597,15 @@ Window {
             visible = true;
             settingAnime.running = true;
             barLeftWidgets.y = -48;
+        }
+        function readyStart(): void {
+            mainLayout.visible = true;
+            barLeftWidgets.y = 12;
+            settingsView.visible = false;
+            settingsView.active = false;
+            settingsView.source = "";
+            sourceComponent = setWidget;
+            Config.isFirst = false;
         }
     }
 
@@ -727,30 +700,6 @@ Window {
         bands: 128
     }
 
-    SystemTrayManager {
-        id: systemTray
-        iconSource: "qrc:/QueMusic/resources/icon.ico"
-        title: "QueMusic"
-        playing: Playback.inplay
-        nowPlaying: Playback.musicTitle + (Playback.musicArtist ? " - " + Playback.musicArtist : "")
-
-        onShowWindowRequested: win.restoreWindow()
-        onPlayPauseRequested: Playback.togglePlay()
-        onPreviousRequested: Playback.previous()
-        onNextRequested: Playback.next(false)
-        onQuitRequested: win.quitApp()
-        onActivated: (reason) => {
-            // 左键单击 / 双击托盘图标：恢复主界面
-            if(reason === SystemTrayManager.Trigger || reason === SystemTrayManager.DoubleClick)
-                win.restoreWindow();
-        }
-    }
-
-    SmtcBridge {
-        id: smtc
-        targetWindow: window
-    }
-
 
     SearchCard {
         id: searchCard
@@ -766,20 +715,6 @@ Window {
         id: desktopPlayer
     }
 
-    Loader {
-        id: desktopPlayerLoader
-        active: false
-        asynchronous: true
-        visible: status === Loader.Ready
-        source: "qrc:/QueMusic/components/DesktopPlayerWindow.qml"
-    }
-    Loader {
-        id: desktopLyricsLoader
-        active: false
-        asynchronous: true
-        visible: status === Loader.Ready
-        source: "qrc:/QueMusic/components/DesktopLyrics.qml"
-    }
     QAlertDialog {
         id: globalDialog
         title: "Dialog"
@@ -820,12 +755,6 @@ Window {
             }
         }
     }
-    QMessage {
-        id: mainMessage
-        function openSimpleDialog(title: string, text: string, callBack: var): void {
-            mainMessage.dialog(title,text,"\uf11a");
-        }
-    }
     QOptionDialog {
         id: picWatch
         property string source: "qrc:/QueMusic/resources/app/musicpic.png"
@@ -845,9 +774,9 @@ Window {
                 mainWarn.tiped("图片尚未加载完成，请稍候", 0);
             }
         }
-        function dialog(_source: string, _title: string): void {
-            source = _source;
-            fileName = _title + ".png";
+        function dialog(source: string, title: string): void {
+            source = source;
+            fileName = title + ".png";
             picWatch.open();
         }
 
@@ -902,16 +831,87 @@ Window {
 
     Loader {
         id: textWatch
-        anchors.fill: parent
         active: false
         asynchronous: true
         visible: status === Loader.Ready
         source: "qrc:/QueMusic/components/QTextWindow.qml"
     }
 
-    // 扩展点：整窗覆盖层（插件自己定位，默认不吃鼠标事件）
-    PluginSlot { slotName: "window.overlay"; target: Overlay.overlay }
-    PluginHost {
-        onPluginLoaded: window.syncTitleBarHitTest()
+    // 功能插件
+    Repeater {
+        model: Plugins.activeFunctions
+
+        delegate: Loader {
+            id: pluginLoader
+            required property var modelData
+            anchors.fill: parent
+            asynchronous: true
+            z: 30
+
+            property string loadedKey: ""
+
+            function activate(): void {
+                const key = pluginLoader.modelData ? pluginLoader.modelData.id : "";
+                if (key === pluginLoader.loadedKey)
+                    return;
+                pluginLoader.loadedKey = key;
+                if (key.length === 0) {
+                    pluginLoader.source = "";
+                    return;
+                }
+                pluginLoader.setSource(pluginLoader.modelData.source, { api: pluginCtx });
+            }
+
+            Component.onCompleted: activate()
+            onModelDataChanged: if (pluginCtx) activate()
+
+            onStatusChanged: {
+                if (status !== Loader.Error)
+                    return;
+                const plugin = pluginLoader.modelData;
+                if (!plugin)
+                    return;
+                mainWarn.tiped("插件「" + plugin.name + "」加载失败", 0);
+                Qt.callLater(() => Plugins.setEnabled(plugin.id, false));
+            }
+
+            onLoaded: Qt.callLater(window.syncTitleBarHitTest)
+
+            PluginContext {
+                id: pluginCtx
+                pluginId: pluginLoader.modelData.id
+                pluginName: pluginLoader.modelData.name
+                pluginDir: pluginLoader.modelData.path
+                pluginUrl: pluginLoader.modelData.source
+                hostWindow: window
+                hostTitleBar: barRightWidgets
+                hostPlayerBar: musicControlMin.playerBarSlot
+                hostSidebar: sidebar.sidebarBottom
+                hostOverlay: Overlay.overlay
+            }
+        }
     }
+
+    QTip {
+        id: mainTip
+        delay: 480
+    }
+
+    Rectangle {
+        id: picWidget
+        width: 256
+        height: 256
+        color: Theme.containColor
+        visible: false
+        layer.enabled: true
+        layer.smooth: true
+        Text {
+            anchors.centerIn: parent
+            text: "\uf044"
+            color: Theme.fontColor
+            font.pixelSize: 128
+            font.family: Fonts.icon
+        }
+    }
+
 }

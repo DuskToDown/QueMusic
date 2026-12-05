@@ -49,13 +49,20 @@ public:
 
     void setQuality(int quality) { m_quality = qBound(0, quality, 3); }
 
-    static QByteArray kugouWebSignature(const QJsonObject &params);
+
     static QString randomGuid();
     static QString kugouMidFromGuid(const QString &guid);
+
+    // 登录/网关共用：md5(salt + 排序后的 k=v + body + salt)
+    static QByteArray signature(const QVariantMap &params, const QByteArray &salt,
+                                const QByteArray &body = QByteArray());
+    static inline const QByteArray SaltWeb{"NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"};
 
 protected:
     void onSearchSongs(const QString &keyword, int type, int page, int pageSize) override;
     void onSearchLyrics(const QString &keyword, int page, int pageSize) override;
+    void onSearchMvs(const QString &keyword, int page, int pageSize, const QString &action) override;
+    void onMvInfo(const QString &hash) override;
     void onPlaylistMenu(int type) override;
     void onMusicPlaylists(const QString &tagid, int page, int pageSize) override;
     void onCategoryPlaylists(const QString &categoryid, int page, int pageSize) override;
@@ -63,6 +70,9 @@ protected:
     void onRecommendSongs(int page, int pageSize) override;
     void onHotPlaylistMenu(int type) override;
     void onHotPlaylists(int page, int pageSize) override;
+    void onRecommendPlaylists(int page, int pageSize) override;
+    void onUserFavoriteSongs(int page, int pageSize) override;
+    void onFollowedArtists(int page, int pageSize) override;
     void onNewSongs(int type, int page, int pageSize) override;
     void onAllToplist() override;
     void onMusicToplist(int page, int pageSize, int rankid) override;
@@ -74,22 +84,26 @@ protected:
     void onComments(const QString &hash, int page, int pageSize) override;
     void onPersonalFm(int page, int pageSize) override;
     void onPersonalRadar(int page, int pageSize) override;
+    void onUserPlaylists(int page, int pageSize) override;
 
 private:
     using Callback = std::function<void(const QJsonObject &)>;
     void get(const QString &url, const Callback &cb);
-    void getLite(const QString &url, const Callback &cb);
+    // 概念版请求统一走 gateway.kugou.com，目标服务由 x-router 指定
+    void getLite(const QString &url, const Callback &cb, const QByteArray &router = QByteArray());
     // 按顺序尝试多个镜像地址，传输层失败（连接被重置等）时自动切下一个
     void getWithMirrors(const QStringList &urls, const Callback &cb);
 
     QString cookieValue(const QStringList &keys) const;
 
-    static QByteArray kugouAndroidSignature(const QVariantMap &params);
-
     QJsonObject songInfoBaseParams() const;
     QVariantMap liteBaseParams() const;
 
     // 列表接口的公共解析 / 请求（合并了原先各写一遍的重复实现）。
+    void searchSpecial(const QString &keyword, int page, int pageSize, const QString &action);
+    void requestUserLists(const std::function<void(const QJsonArray &)> &done);
+    void requestCollectionTracks(const QString &gid, int page, int pageSize, const QString &action);
+    QString rsaEncryptPayload(const QString &payload) const;
     void performSearch(const QString &keyword, int type, int page, int pageSize,
                        const QString &resultAction);
     void requestRankSongs(int rankid, int page, int pageSize, const QString &action);
@@ -107,6 +121,8 @@ private:
         int trackerRate = 0;
         int trackerStatus = 0;
         bool trackerDone = false;
+        int metaPrivilege = 0;
+        int metaPayType = 0;
 
         QString albumId;
         QString albumAudioId;
@@ -130,6 +146,10 @@ private:
                             const QSharedPointer<PlayRequest> &st, const QString &auth,
                             const QString &openTime, int quality, const QString &reason);
 
+    // 会员曲：/v6/priv_url（标准版 token + vip_token）
+    void requestPrivUrl(const QString &hash, int type,
+                        const QSharedPointer<PlayRequest> &st, const QString &reason);
+
     void requestSignedPlayInfo(const QString &hash, int type,
                                const QSharedPointer<PlayRequest> &st, const QString &reason);
     void requestSongInfo(const QJsonObject &params, const QString &hash, int type,
@@ -145,6 +165,8 @@ private:
     QString m_cookie;
     QString m_mid;
     QString m_dfid;
+    QString m_recommendKeyword;
+    int m_recommendPage = 1;
     int m_quality = 1;
     QString m_liteUserAuth;
     QHash<QString, QString> m_mixIdCache;
