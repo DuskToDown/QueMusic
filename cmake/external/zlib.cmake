@@ -59,7 +59,22 @@ if(WIN32)
         set(_qm_zlib_include_dir "${CMAKE_BINARY_DIR}/zlib-include")
         file(MAKE_DIRECTORY "${_qm_zlib_include_dir}")
         configure_file("${_qm_zlib_src_include}/zlib.h" "${_qm_zlib_include_dir}/zlib.h" COPYONLY)
-        configure_file("${_qm_zlib_src_include}/zconf.h" "${_qm_zlib_include_dir}/zconf.h" COPYONLY)
+        # 借来的 zconf.h 是 configure 过的版本，里面把 “Z_HAVE_UNISTD_H” 写死成了 #if 1，
+        # 于是会 #include <unistd.h>。MinGW 有 unistd.h 所以没事，但 MSVC 没有 → C1083。
+        # 这里只把 unistd 那一段的 #if 1 改成 #if 0（保留紧邻的 Z_HAVE_STDARG_H 那段），
+        # 关掉后 z_off_t 会回退成 long（Windows 上与 off_t 一致），两种工具链都正确。
+        file(READ "${_qm_zlib_src_include}/zconf.h" _qm_zconf)
+        string(REPLACE
+            "#if 1    /* was set to #if 1 by ./configure */\n#  define Z_HAVE_UNISTD_H"
+            "#if 0    /* patched: no unistd.h on Windows */\n#  define Z_HAVE_UNISTD_H"
+            _qm_zconf "${_qm_zconf}")
+        if(_qm_zconf MATCHES "#if 0    /\\* patched: no unistd.h on Windows \\*/")
+            message(STATUS "[QueMusic] zlib: zconf.h patched for Windows (unistd.h disabled)")
+        else()
+            message(WARNING "[QueMusic] zlib: could not patch zconf.h; MSVC may fail on <unistd.h>")
+        endif()
+        file(WRITE "${_qm_zlib_include_dir}/zconf.h" "${_qm_zconf}")
+        unset(_qm_zconf)
     endif()
 else()
     get_filename_component(_qm_zlib_libdir "${QUEMUSIC_ZLIB_LIBRARY}" DIRECTORY)

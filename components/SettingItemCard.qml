@@ -17,12 +17,12 @@ Item {
         if(isBigItem) {
             children[3].x = 16;
             children[3].y = 60;
-            children[3].width = Qt.binding(function(): real { return settingItem.width - 32 });
+            children[3].width = Qt.binding(function() { return settingItem.width - 32 });
             children[3].height = 40;
         } else {
-            children[3].x = Qt.binding(function(): real { return settingItem.width - children[3].width - 16 });
+            children[3].x = Qt.binding(function() { return settingItem.width - children[3].width - 16 });
             children[3].y = 14;
-            children[3].width = Qt.binding(function(): real { return settingItem.controlWidth });
+            children[3].width = Qt.binding(function() { return settingItem.controlWidth });
             children[3].height = 36;
         }
     }

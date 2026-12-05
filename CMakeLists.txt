@@ -419,17 +419,32 @@ if(WIN32)
             COMMENT "Copying QWindowKit runtime libraries next to the executable...")
     endif()
 
-    # FFmpeg 运行库取 Qt 自带的那套（同版本，仓库不再携带 dll）；Debug 不跑 qt_deploy_runtime，这里补齐
-    file(GLOB _qm_ffmpeg_runtime
-        "${QT6_INSTALL_PREFIX}/bin/avcodec-*.dll"
-        "${QT6_INSTALL_PREFIX}/bin/avformat-*.dll"
-        "${QT6_INSTALL_PREFIX}/bin/avutil-*.dll"
-        "${QT6_INSTALL_PREFIX}/bin/swresample-*.dll")
-    if(_qm_ffmpeg_runtime)
+    # FFmpeg 运行库的 DLL 文件名必须和 ffmpeg/lib 里的导入库同一大版本（avcodec-61/avformat-61/avutil-59/swresample-5）。
+    # Qt 6.12 自带的 FFmpeg 已升到 avcodec-63，文件名对不上——直接拷 Qt bin 的 av*.dll 没用，exe 运行时仍报缺 avcodec-61.dll。
+    # 所以按版本名去找：优先仓库 ffmpeg/bin，其次 Qt bin，再退到 Qt 设计工具的 reduced 版 bin（同机 Qt 6.12 自带 7.1.3）。
+    set(_qm_ffmpeg_runtime_names avcodec-61 avformat-61 avutil-59 swresample-5)
+    set(_qm_ffmpeg_runtime_dir "")
+    foreach(_d IN ITEMS
+            "${QUEMUSIC_FFMPEG_ROOT}/bin"
+            "${QT6_INSTALL_PREFIX}/bin"
+            "${QT6_INSTALL_PREFIX}/../../Tools/QtDesignStudio/qt6_design_studio_reduced_version/bin")
+        if(EXISTS "${_d}/avcodec-61.dll")
+            set(_qm_ffmpeg_runtime_dir "${_d}")
+            break()
+        endif()
+    endforeach()
+    if(_qm_ffmpeg_runtime_dir)
+        set(_qm_ffmpeg_runtime "")
+        foreach(_n IN LISTS _qm_ffmpeg_runtime_names)
+            list(APPEND _qm_ffmpeg_runtime "${_qm_ffmpeg_runtime_dir}/${_n}.dll")
+        endforeach()
+        message(STATUS "[QueMusic] FFmpeg runtime (7.1): ${_qm_ffmpeg_runtime_dir}")
         add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_qm_ffmpeg_runtime}
                     $<TARGET_FILE_DIR:${PROJECT_NAME}>
-            COMMENT "Copying FFmpeg runtime libraries from Qt...")
+            COMMENT "Copying FFmpeg 7.1 runtime libraries (avcodec-61/...)")
+    else()
+        message(WARNING "[QueMusic] 未找到与 ffmpeg/lib 匹配的 FFmpeg 7.1 运行库(avcodec-61.dll)；运行时会缺 DLL。")
     endif()
 endif()
 
